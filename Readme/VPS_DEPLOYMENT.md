@@ -5,6 +5,7 @@ How the Kossti backend, database and frontend run on the Contabo VPS, how they w
 - [0. Cheat sheet: every command, by situation](#0-cheat-sheet-every-command-by-situation)
 - [1. How it is set up](#1-how-it-is-set-up)
 - [2. When the site is offline](#2-when-the-site-is-offline)
+- [2A. Server or Docker keeps going down](#2a-server-or-docker-keeps-going-down)
 - [3. Day-to-day commands](#3-day-to-day-commands)
 - [3A. Database backup and restore](#3a-database-backup-and-restore)
 - [4. Installation log: what was done, step by step](#4-installation-log-what-was-done-step-by-step)
@@ -44,6 +45,16 @@ pm2 restart kossti --update-env    # restart the frontend only
 pm2 restart all                    # restart every PM2 app
 systemctl status nginx             # nothing loads at all?
 nginx -t && systemctl restart nginx
+```
+
+### Server or Docker went down (details: section 2A)
+
+```bash
+/var/www/kossti-api/kossti.sh doctor > /root/doctor-$(date +%F-%H%M).txt 2>&1   # run FIRST, before restarting
+cat /root/doctor-*.txt | less                    # read it (q to quit)
+systemctl restart docker                         # Docker hangs: restarts ALL containers of ALL projects
+cd /var/www/kossti-api && ./kossti.sh start      # then make sure Kossti is up
+./kossti.sh status
 ```
 
 ### Find out why
@@ -324,6 +335,125 @@ Running out of memory or disk is the most common reason for everything stopping 
 In `pm2 list`, the `↺` column counts restarts of the frontend. Your own `pm2 restart` commands count too, but if the number keeps rising by itself, the app is crashing: check `pm2 logs kossti --lines 100`.
 
 The site cannot be tested with `curl` from the server: its anti-scraper protection answers `403 Blocked` to curl. Test the frontend in a browser; `kossti.sh status` treats 403 as "up".
+
+---
+
+## 2A. Server or Docker keeps going down
+
+If the site goes down again and again and you have to restart Docker, find out **why**: restarting only hides the cause. This VPS also runs other projects (mortalbook with libretranslate, fb-outlet, a Java program), so one of **them** can bring everything down.
+
+### Step 1: Collect the facts, right after it happens (before restarting)
+
+```bash
+/var/www/kossti-api/kossti.sh doctor > /root/doctor-$(date +%F-%H%M).txt 2>&1
+cat /root/doctor-*.txt
+```
+
+`doctor` shows: reboots, memory and swap, disk, Docker disk use, every container's exit code / OOMKilled / restart count, memory per container, the biggest memory users, out-of-memory kills from the kernel log, Docker service errors, whether Docker starts on boot, the watchdog's last actions and the frontend restarts. It changes nothing.
+
+If Docker does not answer at all, `doctor` still prints the non-Docker parts. Save the file, then restart (step 3).
+
+### Step 2: Read the result
+
+| `doctor` shows | Cause | Fix |
+|---|---|---|
+| `OOMKilled=true`, `exit=137`, or `Killed process ...` / `Out of memory` lines | **RAM full**: Linux killed a process | Add swap (A), check the biggest memory users, limit memory (C) |
+| Swap `0B` | no safety net when RAM is full | Add swap (A) |
+| Disk above ~90%, or big `RECLAIMABLE` in docker system df | **Disk full**: Docker and databases fail | Clean up (B) |
+| `!!! docker is not responding`, or many errors under "Docker service" | Docker daemon hangs | The watchdog restarts it automatically now; set `live-restore` (D) |
+| `last -x reboot` shows a reboot at that time | the whole VPS restarted (Contabo maintenance or a crash) | Make sure everything starts on boot (E) |
+| `restarts=` high for one container | that container crashes in a loop | `docker logs --tail 100 NAME` |
+| Watchdog log full of `API down` / `Frontend down` | Kossti itself crashing | `./kossti.sh logs`, `pm2 logs kossti` |
+
+### Step 3: Restart (if needed)
+
+```bash
+systemctl restart docker                      # Docker hangs: restarts ALL containers (all projects)
+cd /var/www/kossti-api && ./kossti.sh start   # make sure Kossti is up
+./kossti.sh status
+pm2 restart kossti --update-env               # only if the frontend is down too
+```
+
+### Automatic recovery (already in `kossti.sh watchdog`, every 5 minutes)
+
+| Check | Action | Limit |
+|---|---|---|
+| `docker info` does not answer within 30 s | `systemctl restart docker` | at most once per 30 minutes (no loop) |
+| API health does not answer | `docker compose up -d` + restart `api` | each command max 3 minutes |
+| Frontend does not answer (403 counts as up) | `pm2 restart kossti` | |
+| Deploy or restore running | does nothing | lock older than 30 min is ignored |
+
+Every action writes a line plus the memory / swap / disk state at that moment into `/var/log/kossti-watchdog.log`, so later you can see whether RAM or disk was full when it happened:
+
+```
+2026-12-20 03:15:01 API down, restarting
+          state: 112 MB RAM available of 7951, 2048/2048 MB swap used, 74% disk used
+```
+
+`docker restart` restarts the other projects' containers too. They come back by themselves if their compose files have `restart: always`/`unless-stopped`.
+
+### Fixes
+
+**A. Add swap** (only if `swapon --show` prints nothing). 4 GB swap file:
+
+```bash
+swapon --show                              # empty = no swap
+fallocate -l 4G /swapfile
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab   # keep it after reboot
+sysctl vm.swappiness=10                          # use swap only when RAM is nearly full
+echo 'vm.swappiness=10' > /etc/sysctl.d/99-swappiness.conf
+free -h                                          # Swap line now shows 4.0G
+```
+
+**B. Free disk space**
+
+```bash
+df -h /
+docker system df                          # what Docker uses
+docker image prune -a -f --filter until=168h   # images not used by any container, older than 7 days
+docker builder prune -f                   # build cache (each deploy adds some; deploy now cleans >7 days)
+journalctl --vacuum-size=200M             # shrink the system log
+du -xh / --max-depth=2 2>/dev/null | sort -h | tail -15   # biggest folders
+```
+
+Do **not** use `docker system prune --volumes`: it can delete other projects' database volumes.
+
+**C. Memory: who uses it, and limits**
+
+```bash
+docker stats --no-stream                  # memory per container
+ps -eo pid,rss,comm --sort=-rss | head    # biggest processes (RSS in KB)
+```
+
+Kossti itself is small (Go API ~50–100 MB, Postgres a few hundred MB). If another project's container (e.g. `mortalbook-translate-1`, libretranslate) or the Java program uses most of the RAM, give it a memory limit in **that** project's compose file (`mem_limit: 1g`), or move it, after checking with its owner. To cap Kossti so it can never take RAM from the others, add to `docker-compose.prod.yml` under `api:` `mem_limit: 512m` and under `postgres:` `mem_limit: 1g`, then `./kossti.sh start`.
+
+**D. Docker daemon settings:** containers keep running while Docker restarts (`live-restore`), and logs of **all** containers are size-limited:
+
+```bash
+cat /etc/docker/daemon.json 2>/dev/null   # if it exists, merge these keys into it instead
+cat > /etc/docker/daemon.json <<'EOF'
+{
+  "live-restore": true,
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "20m", "max-file": "5" }
+}
+EOF
+systemctl reload docker                   # live-restore applies now; log limits apply to new containers
+docker info | grep -i "live restore"      # Live Restore Enabled: true
+```
+
+**E. Everything starts after a VPS reboot**
+
+```bash
+systemctl enable docker containerd        # Docker on boot
+pm2 startup && pm2 save                   # frontend on boot
+systemctl is-enabled docker containerd    # enabled enabled
+```
+
+Kossti's containers have `restart: always`, so they start together with Docker.
 
 ---
 
@@ -908,6 +1038,11 @@ Railway keeps running with the old data. Once the frontend and Flutter app use t
 | `docker stop NAME` | Stop a container. |
 | `docker update --restart=no NAME` | Stop a container from starting again after a reboot. |
 | `docker image prune -f` | Delete old unused images to free disk space (done by `kossti.sh deploy`). |
+| `docker builder prune -f` | Delete Docker build cache (deploy removes cache older than 7 days). |
+| `docker system df` | Disk used by images, containers, volumes, build cache. |
+| `docker stats --no-stream` | Memory and CPU per container, right now. |
+| `docker inspect -f '{{.State.OOMKilled}}' NAME` | `true` = the container was killed for using too much memory. |
+| `systemctl restart docker` | Restart the Docker service: **all** containers of all projects restart. |
 
 ### PostgreSQL tools
 
@@ -962,6 +1097,11 @@ Railway keeps running with the old data. Once the frontend and Flutter app use t
 | `ss -ltnp` | List every listening port and the program using it. |
 | `kill PID` | Stop a process by its process id. |
 | `free -h` / `df -h` | Memory use / disk use. |
+| `swapon --show` | Show swap (empty = none). |
+| `uptime` / `last -x reboot` | How long the VPS is up / when it rebooted. |
+| `journalctl -k \| grep -i oom` | Out-of-memory kills in the kernel log. |
+| `journalctl -u docker --since "1 day ago"` | Docker service log. |
+| `timeout 30 CMD` | Stop CMD if it takes longer than 30 seconds. |
 | `ssh root@IP` | Log in to the VPS. |
 | `scp files root@IP:/path/` | Copy files from the PC to the VPS. Run on the **PC**. |
 | `scp root@IP:/path/file C:\folder\` | Copy a file from the VPS to the PC. Run on the **PC**. |
@@ -1006,6 +1146,7 @@ Railway keeps running with the old data. Once the frontend and Flutter app use t
 | `bash: cd: I:GOkosstigocrit_server` / `Remove-Item: command not found` on the PC | PowerShell commands typed into **Git Bash**. | Section 9: Git Bash uses `/i/GO/kossti/...` and `rm`. |
 | `git push` but no GitHub Action ran | Nothing was committed. | `git commit` first, then `git push` (section 8, step 7). |
 | Action fails: `usage: ssh [-46AaCf...` exit code 255 | Secrets missing in **that** repo (`SSH_HOST`/`SSH_USER` empty). | Add the 4 secrets in that repo (section 8, step 5), re-run. |
+| Site down repeatedly, had to `systemctl restart docker` | Unknown yet: RAM, disk, or Docker hanging (shared VPS). | Run `./kossti.sh doctor` right after it happens, then section 2A. The watchdog now restarts a hanging Docker by itself. |
 | `failed to bind host port 127.0.0.1:8080/tcp: address already in use` | Port 8080 is used by another program on the VPS (a Java process). | Kossti uses host port **8090** instead. Check a port with `ss -ltnp \| grep ':8090'`. |
 
 Never run `docker compose down -v` once the database holds real data.

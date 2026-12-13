@@ -32,6 +32,16 @@ wait_api_healthy() {
   return 1
 }
 maint_start() { touch "$MAINT_LOCK"; trap 'rm -f "$MAINT_LOCK"' EXIT; }
+# docker compose with a time limit, so a hanging Docker cannot block cron forever.
+dct() { timeout "${DCT_TIMEOUT:-180}" docker compose --env-file .env.production -f docker-compose.prod.yml "$@"; }
+# One line with memory / swap / disk, written into the watchdog log on every restart.
+snapshot() {
+  local mem swap disk
+  mem="$(free -m | awk '/^Mem:/{print $7" MB RAM available of "$2}')"
+  swap="$(free -m | awk '/^Swap:/{print $3"/"$2" MB swap used"}')"
+  disk="$(df -h / | awk 'NR==2{print $5" disk used"}')"
+  echo "          state: $mem, $swap, $disk"
+}
 
 # Everything runs inside main(), so bash has read the whole script before it
 # starts. That matters because "deploy" replaces this file via git.
@@ -54,6 +64,7 @@ case "${1:-help}" in
     "$APP_DIR/kossti.sh" backup
     dc up -d --build api
     docker image prune -f >/dev/null
+    docker builder prune -f --filter until=168h >/dev/null || true   # old build cache fills the disk
     echo "Waiting for the API to become healthy..."
     if ! wait_api_healthy 150; then
       echo "ERROR: API is not healthy after deploy. Last log lines:"
@@ -156,6 +167,8 @@ case "${1:-help}" in
     ;;
   watchdog)
     # Run from cron every few minutes: restarts whatever is not answering.
+    exec 9>/tmp/kossti-watchdog.run
+    flock -n 9 || return 0   # previous run still busy: skip
     if [ -e "$MAINT_LOCK" ]; then
       # A deploy/restore normally takes minutes; a lock older than 30 min is stale.
       if [ -n "$(find "$MAINT_LOCK" -mmin +30)" ]; then
@@ -165,18 +178,69 @@ case "${1:-help}" in
         return 0
       fi
     fi
+    # Docker itself not answering (every docker command hangs): restart the
+    # Docker service. At most once per 30 minutes, so it can never loop.
+    if ! timeout 30 docker info >/dev/null 2>&1; then
+      stamp=/tmp/kossti-docker-restart.stamp
+      if [ -z "$(find "$stamp" -mmin -30 2>/dev/null)" ]; then
+        echo "$(date '+%F %T') Docker not responding, restarting the Docker service"
+        snapshot
+        touch "$stamp"
+        systemctl restart docker || true
+        sleep 20
+      else
+        echo "$(date '+%F %T') Docker still not responding (restarted <30 min ago), waiting"
+        return 0
+      fi
+    fi
     if ! curl -fsS -m 10 "$API_HEALTH_URL" >/dev/null; then
       echo "$(date '+%F %T') API down, restarting"
-      dc up -d
-      dc restart api
+      snapshot
+      dct up -d || true
+      dct restart api || true
     fi
     if ! frontend_up 10; then
       echo "$(date '+%F %T') Frontend down, restarting"
+      snapshot
       pm2 restart "$FRONTEND_PM2_NAME" --update-env
     fi
     ;;
+  doctor)
+    # Collects everything needed to find out why the server went down.
+    (
+    set +e +o pipefail
+    echo "=== Uptime and reboots (did the whole VPS restart?)"
+    uptime; last -x reboot shutdown 2>/dev/null | head -6
+    echo; echo "=== Memory: look at 'available'. Swap 0B = no safety net"
+    free -h; swapon --show
+    echo; echo "=== Disk (problems start above ~90%)"
+    df -h /
+    echo; echo "=== Docker disk usage (RECLAIMABLE can be cleaned)"
+    timeout 60 docker system df || echo "!!! docker is not responding"
+    echo; echo "=== Containers: exit=137 or OOMKilled=true means killed (usually out of memory)"
+    for n in $(timeout 30 docker ps -aq); do
+      timeout 10 docker inspect -f '{{.Name}}  {{.State.Status}}  exit={{.State.ExitCode}}  OOMKilled={{.State.OOMKilled}}  restarts={{.RestartCount}}  started={{.State.StartedAt}}' "$n"
+    done
+    echo; echo "=== Memory use per container"
+    timeout 30 docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}'
+    echo; echo "=== Biggest memory users (RSS in MB)"
+    ps -eo pid,rss,comm --sort=-rss | awk 'NR==1{print "PID      MB  COMMAND"; next} NR<=10{printf "%-7s %5d  %s\n",$1,$2/1024,$3}'
+    echo; echo "=== Out-of-memory kills in the kernel log (last 7 days)"
+    (journalctl -k --since "7 days ago" --no-pager 2>/dev/null || dmesg -T 2>/dev/null) \
+      | grep -i -E "out of memory|oom-kill|killed process" | tail -15
+    echo "(nothing above = no out-of-memory kills found)"
+    echo; echo "=== Docker service warnings/errors (last 3 days)"
+    journalctl -u docker --since "3 days ago" --no-pager -p warning 2>/dev/null | tail -20
+    echo; echo "=== Docker starts on boot? (want: enabled enabled active)"
+    systemctl is-enabled docker containerd; systemctl is-active docker
+    echo; echo "=== Watchdog: last actions"
+    tail -20 /var/log/kossti-watchdog.log 2>/dev/null || echo "no watchdog log yet"
+    echo; echo "=== Frontend (PM2)"
+    pm2 describe "$FRONTEND_PM2_NAME" 2>/dev/null | grep -E "restarts|uptime|unstable"
+    )
+    ;;
   *)
-    echo "Usage: $0 {start|stop|restart|restart-all|deploy|deploy-web|status|logs [api|postgres]|backup|list-backups|test-restore [FILE]|restore FILE|watchdog}"
+    echo "Usage: $0 {start|stop|restart|restart-all|deploy|deploy-web|status|logs [api|postgres]|backup|list-backups|test-restore [FILE]|restore FILE|watchdog|doctor}"
     ;;
 esac
 }
