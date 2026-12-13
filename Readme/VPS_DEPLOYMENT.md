@@ -1151,6 +1151,7 @@ Open the failed run in the Actions tab and read the last lines of the **Deploy**
 | Message | Cause | Fix |
 |---|---|---|
 | `Build the API` step failed | Go code does not compile. Nothing was deployed; the site still runs the old version. | Fix the code, push again. |
+| `Secret SSH_... is missing or empty` (step **Check secrets**), or ssh prints `usage: ssh [-46AaCf...` with exit code 255 | That secret is not set **in this repo**. Secrets are per repo: the frontend repo having them does not help the backend. | Add the 4 secrets in this repo (section 8, step 5). Names must be exact, under **Actions** secrets (not Variables). Then Actions → failed run → **Re-run all jobs**. |
 | `Host key verification failed` | `SSH_KNOWN_HOSTS` wrong/empty, or the VPS was reinstalled. | Redo step 4 → update the secret. |
 | `Permission denied (publickey)` | `SSH_PRIVATE_KEY` wrong, or the `authorized_keys` line is missing. | Redo steps 3–5. |
 | `Not allowed: '...'` | Workflow sends a word other than `deploy-api`/`deploy-web`/`status`. | Check the last line of the workflow file. |
