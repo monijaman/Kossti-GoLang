@@ -12,6 +12,7 @@ How the Kossti backend, database and frontend run on the Contabo VPS, how they w
 - [6. Command dictionary](#6-command-dictionary)
 - [7. Problems we hit and their fixes](#7-problems-we-hit-and-their-fixes)
 - [8. GitHub Actions: automatic deploy](#8-github-actions-automatic-deploy)
+- [9. GitHub token cleanup, Git Bash vs PowerShell](#9-github-token-cleanup-git-bash-vs-powershell)
 
 ---
 
@@ -202,7 +203,21 @@ ssh -i /root/.ssh/github_actions root@localhost status   # test the GitHub key (
 cat /root/.ssh/authorized_keys                           # keys allowed to log in
 ```
 
-GitHub → repo → **Actions** tab: see each deploy, its log, and the **Run workflow** button to deploy again.
+GitHub → repo → **Actions** tab: see each deploy, its log, and the **Run workflow** button to deploy again. Failed run → **Re-run all jobs** after fixing a secret.
+
+```bash
+# PC, Git Bash: always commit before push, otherwise nothing is deployed
+cd /i/GO/kossti/gocrit_server
+git status && git add <files> && git commit -m "message" && git push origin main
+git log --oneline -1 origin/main      # GitHub has the newest commit?
+```
+
+Secrets (per repo, both need all 4): `SSH_HOST`, `SSH_USER`, `SSH_PRIVATE_KEY`, `SSH_KNOWN_HOSTS`. Section 8, steps 4–5.
+
+```bash
+ssh-keyscan -t ed25519,ecdsa,rsa VPS_IP 2>/dev/null | grep -v '^#'   # → SSH_KNOWN_HOSTS
+grep -c 'kossti.sh ci' /root/.ssh/authorized_keys                    # GitHub key installed? (1)
+```
 
 ### Reset a broken, EMPTY database (deletes all data)
 
@@ -224,6 +239,27 @@ docker compose -f docker-compose.prod.yml ps       # wait for (healthy)
 ---
 
 ## 1. How it is set up
+
+### Current status
+
+| Item | Status |
+|---|---|
+| Backend API in Docker on the VPS (port 8090) | ✅ running, healthy (2026-12-13) |
+| PostgreSQL 17 in Docker, all data copied from Railway | ✅ 28 tables, 2255 products, verified |
+| Frontend (PM2 `kossti`) uses the VPS API (`API_URL=http://127.0.0.1:8090`) | ✅ |
+| `kossti.sh` with status / backup / restore / deploy / watchdog | ✅ installed on the VPS |
+| Backup tested (`test-restore`) | ✅ 2255 products / 9 users / 1158 reviews |
+| GitHub Actions deploy, backend `gocrit_server` | ✅ working (2026-12-14) |
+| GitHub Actions deploy, frontend `Kossti-Client` | ✅ working (2026-12-14) |
+| GitHub token removed from git URLs, `.git-credentials` | ✅ PC + VPS clean (section 9) |
+| Nightly backup + watchdog in cron (section 5.4) | check with `crontab -l` |
+| Frontend starts after reboot (`pm2 startup` + `pm2 save`, section 5.3) | check with `systemctl status pm2-root` |
+| `api.kossti.com` (Nginx + HTTPS) for the Flutter app (section 5.5) | to do |
+| Flutter app base URL → `https://api.kossti.com` | to do |
+| Old full-access key removed from `authorized_keys` (section 8, step 6) | check |
+| Railway database password changed (section 5.6) | to do |
+| Railway | still running with the old data (kept on purpose) |
+
 
 ```
 Internet → Nginx ─┬─ kossti.com     → 127.0.0.1:3000  Next.js frontend (PM2)
@@ -964,6 +1000,12 @@ Railway keeps running with the old data. Once the frontend and Flutter app use t
 | Status showed `Frontend: curl: (22) ... error: 403` / `DOWN` | The frontend's middleware blocks the `curl` User-Agent with 403, so the old check thought it was down (and the watchdog would have restarted it every 5 minutes). | `kossti.sh` now counts any HTTP answer below 500 as up. Copy the new `kossti.sh` to the VPS. |
 | `cd: I:GOkosstigocrit_server: No such file` / `Could not resolve hostname your_vps_ip` | A PowerShell (PC) command was run in the VPS terminal, with the IP placeholder still in it. | Run `scp` on the PC with the real IP, or write the file on the VPS with a heredoc (section 4.1). |
 | `/usr/bin/env: 'bash\r'` | Windows line endings in `kossti.sh`. | `sed -i 's/\r$//' kossti.sh` |
+| `./kossti.sh list-backups` only prints the usage line | The VPS still had the old `kossti.sh`. | Copy the new one (`scp` from the PC), `sed -i 's/\r$//' kossti.sh && chmod +x kossti.sh`, check with `./kossti.sh help`. |
+| Watchdog log: `curl: (22) ... 403` + `Frontend down, restarting` | Old watchdog treated the frontend's 403 as down (once, 2026-12-13 20:10). | Fixed in the new `kossti.sh`. `pm2 describe kossti`: uptime grows, `unstable restarts 0`. |
+| `rm: cannot remove '/root/.ssh/github_actions': No such file` | Private key already deleted or never created. | Section 8, step 5 (check commands). |
+| `bash: cd: I:GOkosstigocrit_server` / `Remove-Item: command not found` on the PC | PowerShell commands typed into **Git Bash**. | Section 9: Git Bash uses `/i/GO/kossti/...` and `rm`. |
+| `git push` but no GitHub Action ran | Nothing was committed. | `git commit` first, then `git push` (section 8, step 7). |
+| Action fails: `usage: ssh [-46AaCf...` exit code 255 | Secrets missing in **that** repo (`SSH_HOST`/`SSH_USER` empty). | Add the 4 secrets in that repo (section 8, step 5), re-run. |
 | `failed to bind host port 127.0.0.1:8080/tcp: address already in use` | Port 8080 is used by another program on the VPS (a Java process). | Kossti uses host port **8090** instead. Check a port with `ss -ltnp \| grep ':8090'`. |
 
 Never run `docker compose down -v` once the database holds real data.
@@ -1083,9 +1125,51 @@ ssh-keyscan -t ed25519,ecdsa,rsa $(curl -4 -s ifconfig.me)  # → SSH_KNOWN_HOST
 cat /root/.ssh/github_actions                                # → SSH_PRIVATE_KEY (all lines, incl. BEGIN/END)
 ```
 
+**About the `ssh-keyscan` output.** It prints lines like:
+
+```
+# 1.2.3.4:22 SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8      ← comment, not needed
+1.2.3.4 ssh-rsa AAAAB3NzaC1yc2E...(very long)...
+1.2.3.4 ecdsa-sha2-nistp256 AAAAE2VjZHNh...
+1.2.3.4 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5...
+```
+
+- Copy the lines **without** `#`. Each must have 3 parts: IP, type, long key. The `ssh-rsa` line is about 550 characters and wraps over several screen rows; copy it completely.
+- These are the server's **public** identity, not a secret password.
+- Print only the needed lines: `ssh-keyscan -t ed25519,ecdsa,rsa VPS_IP 2>/dev/null | grep -v '^#'`
+- If copying from the terminal breaks the lines, save them on the PC and copy from Notepad (Git Bash on the PC):
+
+  ```bash
+  ssh root@VPS_IP "ssh-keyscan -t ed25519,ecdsa,rsa VPS_IP 2>/dev/null | grep -v '^#'" > ~/known_hosts.txt
+  notepad ~/known_hosts.txt
+  ```
+
+**Copying the private key.** Select from `-----BEGIN OPENSSH PRIVATE KEY-----` to `-----END OPENSSH PRIVATE KEY-----` (both lines included) and copy:
+
+| Terminal | Copy |
+|---|---|
+| Windows Terminal / PowerShell / VS Code terminal | `Ctrl+Shift+C` or right-click → Copy |
+| Git Bash (MinTTY) | selecting copies, or `Ctrl+Insert` |
+| PuTTY | selecting copies |
+
+`Ctrl+C` alone in a terminal does **not** copy (it cancels). If the copy breaks, use Notepad and delete the file afterwards (Git Bash on the PC):
+
+```bash
+scp root@VPS_IP:/root/.ssh/github_actions ~/github_actions_key
+notepad ~/github_actions_key
+rm ~/github_actions_key
+```
+
+Never put the private key into a git repository or any project file. It belongs only in the GitHub secret.
+
 #### Step 5: Add the secrets in **both** repos
 
-GitHub → repo → **Settings → Secrets and variables → Actions → New repository secret**. Do it in `gocrit_server` **and** in `Kossti-Client` (secrets are per repo; in `Kossti-Client` replace the old values):
+GitHub → repo → **Settings** (last tab, ⚙️) → left menu **Security → Secrets and variables → Actions** → **Secrets** tab → **New repository secret** → Name + Secret → **Add secret**.
+
+- https://github.com/monijaman/gocrit_server/settings/secrets/actions
+- https://github.com/monijaman/Kossti-Client/settings/secrets/actions
+
+Do it in **both** repos. Secrets are per repo: the backend cannot use the frontend's secrets. In `Kossti-Client` some already existed from the old workflow: click ✏️ **Update** and paste the new value.
 
 | Secret | Value |
 |---|---|
@@ -1094,45 +1178,88 @@ GitHub → repo → **Settings → Secrets and variables → Actions → New rep
 | `SSH_PRIVATE_KEY` | the whole private key from step 4 |
 | `SSH_KNOWN_HOSTS` | the `ssh-keyscan` lines from step 4 |
 
+Both repos must then list the same 4 names: `SSH_HOST`, `SSH_KNOWN_HOSTS`, `SSH_PRIVATE_KEY`, `SSH_USER`. GitHub never shows the values again; that is normal.
+
+Common mistakes: added under **Variables** (not Secrets), under **Dependabot/Codespaces** (not Actions), a typo or trailing space in the name, private key copied without the BEGIN/END lines.
+
 Then delete the private key from the VPS (GitHub has it now; the `.pub` and the `authorized_keys` line stay):
 
 ```bash
 rm /root/.ssh/github_actions
 ```
 
+`rm: cannot remove ... No such file or directory` means it was already deleted (or never created). Check:
+
+```bash
+ls -la /root/.ssh/                                  # github_actions.pub must exist
+grep -c 'kossti.sh ci' /root/.ssh/authorized_keys   # must print 1
+```
+
+If `github_actions.pub` is missing or the count is 0, the key was never created: redo step 3. If you lost the private key before saving it in GitHub, make a new one (step 3), update `SSH_PRIVATE_KEY` in **both** repos, and delete the old `kossti.sh ci` line from `authorized_keys`.
+
 #### Step 6: Remove the old frontend deploy key
 
 The old `Kossti-Client` workflow used a key with **full** root access. Find its line in `authorized_keys` (the old one has no `command=` in front) and delete only that line. Do not delete your own login key (the one from your PC).
 
 ```bash
-cp /root/.ssh/authorized_keys /root/.ssh/authorized_keys.bak
-nano /root/.ssh/authorized_keys
+cp /root/.ssh/authorized_keys /root/.ssh/authorized_keys.bak   # backup first
+cat -n /root/.ssh/authorized_keys                              # numbered list, one key per line
+nano /root/.ssh/authorized_keys                                # delete the old line, Ctrl+O Enter, Ctrl+X
 ```
 
-#### Step 7: Push the workflows
+Keep: the line starting with `command="/var/www/kossti-api/kossti.sh ci"` and your own login key. Not sure? Do not delete; restore with `cp /root/.ssh/authorized_keys.bak /root/.ssh/authorized_keys`.
 
-PowerShell on the PC, backend:
+#### Step 7: Push the workflows (what was actually done)
 
-```powershell
-cd I:\GO\kossti\gocrit_server
-git add .github/workflows/deploy.yml kossti.sh docker-compose.prod.yml .dockerignore .gitattributes Readme/VPS_DEPLOYMENT.md readme.md Readme/README.md
+Git Bash on the PC, backend. **Commit, then push.** Pushing without a new commit sends nothing and no workflow starts:
+
+```bash
+cd /i/GO/kossti/gocrit_server
+git status                               # files to commit
+git add .github/workflows/deploy.yml kossti.sh docker-compose.prod.yml Readme/VPS_DEPLOYMENT.md
 git add --chmod=+x kossti.sh
-git commit -m "Add VPS deploy via GitHub Actions"
-git push origin main
+git commit -m "Add GitHub Actions deploy to VPS"
+git push origin main                     # must end with a line like: 0305023..abc1234  main -> main
+git log --oneline -1 origin/main         # check: GitHub has your newest commit
 ```
 
-Frontend (the workflow runs from `main`; local work is on `develop`):
+Frontend: the workflow runs from `main`, local work is on `develop`, and `develop` had commits that were not ready for `main`. So only the workflow commit was copied to `main` with `cherry-pick` (instead of merging all of `develop`):
 
-```powershell
-cd I:\GO\kossti\crit_client
+```bash
+cd /i/GO/kossti/crit_client
+git stash push readme/README.md          # set aside an unrelated, unfinished edit
 git add .github/workflows/deploy.yml
 git commit -m "Deploy via restricted VPS key"
 git push origin develop
-# then merge develop into main (pull request on GitHub, or:)
-git checkout main; git pull; git merge develop; git push origin main; git checkout develop
+
+git checkout main
+git pull origin main
+git cherry-pick develop                  # copies only the newest develop commit to main
+git push origin main                     # starts the frontend deploy
+
+git checkout develop
+git stash pop                            # bring the edit back
 ```
 
 Watch it: GitHub → repo → **Actions** → the newest run. Green ✅ = deployed.
+
+- https://github.com/monijaman/gocrit_server/actions → log ends with `Backend deploy OK`
+- https://github.com/monijaman/Kossti-Client/actions → log ends with `Frontend deploy OK`
+
+No run appears after a push? Check that the commit really reached GitHub (`git log --oneline -1 origin/main`), and that Actions are enabled: repo → **Settings → Actions → General → Allow all actions and reusable workflows**.
+
+#### Step 8: Check that everything works
+
+```bash
+# VPS
+cd /var/www/kossti-api
+git log -1 --oneline                                     # same commit as on GitHub
+./kossti.sh list-backups                                 # a new backup from the deploy
+./kossti.sh status                                       # API ok, Frontend up (HTTP 403)
+grep -c 'kossti.sh ci' /root/.ssh/authorized_keys        # 1
+```
+
+On GitHub: both repos list the 4 secrets; Actions → **Run workflow** (deploy without a code change) → green ✅.
 
 ### Daily use
 
@@ -1152,10 +1279,87 @@ Open the failed run in the Actions tab and read the last lines of the **Deploy**
 |---|---|---|
 | `Build the API` step failed | Go code does not compile. Nothing was deployed; the site still runs the old version. | Fix the code, push again. |
 | `Secret SSH_... is missing or empty` (step **Check secrets**), or ssh prints `usage: ssh [-46AaCf...` with exit code 255 | That secret is not set **in this repo**. Secrets are per repo: the frontend repo having them does not help the backend. | Add the 4 secrets in this repo (section 8, step 5). Names must be exact, under **Actions** secrets (not Variables). Then Actions → failed run → **Re-run all jobs**. |
-| `Host key verification failed` | `SSH_KNOWN_HOSTS` wrong/empty, or the VPS was reinstalled. | Redo step 4 → update the secret. |
-| `Permission denied (publickey)` | `SSH_PRIVATE_KEY` wrong, or the `authorized_keys` line is missing. | Redo steps 3–5. |
+| `Host key verification failed` | `SSH_KNOWN_HOSTS` wrong/empty/cut off, or the VPS was reinstalled. | Redo step 4 (copy complete lines, without `#` lines) → update the secret. |
+| No run appears after `git push` | No new commit was pushed (files were staged but `git commit` was skipped), or Actions are disabled. | `git status`, `git commit`, `git push`; check `git log -1 origin/main`. Settings → Actions → General → allow actions. |
+| `Permission denied (publickey)` / `error in libcrypto` | `SSH_PRIVATE_KEY` wrong or cut off (BEGIN/END lines missing), or the `authorized_keys` line is missing. | Redo steps 3–5. |
 | `Not allowed: '...'` | Workflow sends a word other than `deploy-api`/`deploy-web`/`status`. | Check the last line of the workflow file. |
 | `ERROR: API is not healthy after deploy` | New code starts but crashes (log lines are printed). The database was backed up just before. | Fix and push. Quick undo: `git revert` the commit and push. |
 | `ERROR: frontend does not answer` | Next.js crashed after build. | Check `pm2 logs kossti`; fix and push, or revert. |
 | `fatal: could not read Username` / `Repository not found` (during git fetch) | VPS cannot download the repo. | Step 2 (deploy keys). |
 | `npm ci` error about package-lock | `package-lock.json` does not match `package.json`. | On the PC: `npm install`, commit `package-lock.json`, push. |
+
+---
+
+## 9. GitHub token cleanup, Git Bash vs PowerShell
+
+### Where the token was (found 2026-12-13)
+
+A GitHub personal access token (`ghp_...`) was stored in plain text in two places on the PC:
+
+| Place | What it was |
+|---|---|
+| `I:\GO\kossti\gocrit_server\.git\config` | remote URL `https://monijaman:ghp_...@github.com/monijaman/gocrit_server.git` |
+| `C:\Users\User\.git-credentials` | saved by `credential.helper=store` (plain-text file) |
+
+The VPS was clean (plain `https://github.com/...` remotes, no `/root/.git-credentials`).
+
+### What was done
+
+1. **Revoke on GitHub** (makes the token useless everywhere): github.com → avatar → **Settings → Developer settings → Personal access tokens** → check **Tokens (classic)** and **Fine-grained tokens** → delete it.
+2. **PC, Git Bash:**
+
+   ```bash
+   cd /i/GO/kossti/gocrit_server
+   git remote set-url origin https://github.com/monijaman/gocrit_server.git
+   git remote -v                                   # no ghp_ in the URL
+   git config --global credential.helper manager   # Windows Credential Manager instead of a plain-text file
+   rm ~/.git-credentials                           # delete the plain-text token file
+   ```
+
+   The next `git push` opens a browser to log in; Windows stores the login securely.
+3. **VPS check:**
+
+   ```bash
+   git -C /var/www/kossti-api remote -v
+   git -C /var/www/kossti remote -v
+   ls -la /root/.git-credentials      # "No such file" = good
+   ```
+
+### Check it is clean
+
+```bash
+# PC, Git Bash
+ls ~/.git-credentials                       # No such file or directory
+git config --global credential.helper       # manager
+git -C /i/GO/kossti/gocrit_server remote -v # no ghp_
+grep -l "ghp_" /i/GO/kossti/*/.git/config   # prints nothing
+```
+
+### Repos
+
+| Local folder | GitHub repo | Note |
+|---|---|---|
+| `I:\GO\kossti\gocrit_server` | `monijaman/gocrit_server` | public |
+| `I:\GO\kossti\crit_client` | `monijaman/Kossti-Client` | public; was renamed from `crit_client`, GitHub forwards the old name (same commits) |
+
+Optional, make the PC use the new name: `git -C /i/GO/kossti/crit_client remote set-url origin https://github.com/monijaman/Kossti-Client.git`
+
+Both repos are **public**: never commit `.env`, keys, passwords or tokens. This README contains only placeholders.
+
+### Git Bash vs PowerShell vs VPS
+
+Three different terminals, three different syntaxes:
+
+| | Git Bash (PC) | PowerShell (PC) | VPS (after `ssh root@VPS_IP`) |
+|---|---|---|---|
+| Prompt looks like | `User@PC MINGW64 /i/GO/kossti` | `PS I:\GO\kossti>` | `root@vmiXXXXXXX:~#` |
+| Project folder | `cd /i/GO/kossti/gocrit_server` | `cd I:\GO\kossti\gocrit_server` | `cd /var/www/kossti-api` |
+| Delete a file | `rm file` | `Remove-Item file` | `rm file` |
+| Home folder | `~` = `C:\Users\User` | `$HOME` | `~` = `/root` |
+| `scp` to the VPS | yes | yes | no (you are already on the VPS) |
+
+- `bash: cd: I:GOkosstigocrit_server` = a PowerShell path typed into Git Bash (bash eats the `\`).
+- `Remove-Item: command not found` = a PowerShell command typed into Git Bash.
+- `ssh: Could not resolve hostname your_vps_ip` = the placeholder `VPS_IP` was not replaced, or the command was run on the VPS instead of the PC.
+- Find the VPS IP: run `curl -4 ifconfig.me` on the VPS.
+
