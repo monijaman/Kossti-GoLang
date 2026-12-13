@@ -1,95 +1,529 @@
-# Deploying Kossti on the Contabo VPS
+# Kossti on the Contabo VPS
 
-This guide installs the Go API and its PostgreSQL database on the Contabo VPS with Docker Compose, next to the Next.js frontend that already runs there under PM2. It also covers what to do when the site goes offline.
+How the Kossti backend, database and frontend run on the Contabo VPS, how they were installed, and what every command means.
 
-```
-Internet → Nginx ─┬─ kossti.com     → 127.0.0.1:3000  Next.js (PM2, /var/www/kossti)
-                  └─ api.kossti.com → 127.0.0.1:8080  Go API (Docker, /var/www/kossti-api)
-                                                        └─ PostgreSQL 17 (Docker, not exposed)
-```
-
-| Part | Where | Runs with |
-|---|---|---|
-| Frontend | `/var/www/kossti` | PM2, process name `kossti` |
-| Backend | `/var/www/kossti-api` | Docker Compose service `api` |
-| Database | Docker volume `kossti-api_pgdata` | Docker Compose service `postgres` |
-
-Files used:
-
-- `docker-compose.prod.yml`: the production stack. The database has no public port, and the API listens on `127.0.0.1` only.
-- `kossti.sh`: helper for start, restart, deploy, status, logs, backup and the watchdog.
-- `.env.production`: secrets. It is git-ignored, so create it by hand on the server.
+- [0. Cheat sheet: every command, by situation](#0-cheat-sheet-every-command-by-situation)
+- [1. How it is set up](#1-how-it-is-set-up)
+- [2. When the site is offline](#2-when-the-site-is-offline)
+- [3. Day-to-day commands](#3-day-to-day-commands)
+- [3A. Database backup and restore](#3a-database-backup-and-restore)
+- [4. Installation log: what was done, step by step](#4-installation-log-what-was-done-step-by-step)
+- [5. Remaining setup](#5-remaining-setup)
+- [6. Command dictionary](#6-command-dictionary)
+- [7. Problems we hit and their fixes](#7-problems-we-hit-and-their-fixes)
+- [8. GitHub Actions: automatic deploy](#8-github-actions-automatic-deploy)
 
 ---
 
-## When the site is offline
+## 0. Cheat sheet: every command, by situation
 
-SSH in and run:
+Short version of the whole guide. `bash` blocks run **on the VPS** (log in with `ssh root@VPS_IP`). `powershell` blocks run **in PowerShell on the Windows PC**.
+
+**Facts to remember**
+
+| What | Value |
+|---|---|
+| Frontend | `/var/www/kossti`, PM2 name `kossti`, port 3000 |
+| Backend | `/var/www/kossti-api`, Docker service `api`, port **8090** (8080 inside the container) |
+| Database | Docker service `postgres`, user `kossti`, db `kossti`, volume `kossti-api_pgdata` |
+| Secrets | `/var/www/kossti-api/.env.production` (`.env` is a shortcut to it) |
+| Backups | `/root/backups`, nightly 03:30, kept 14 days |
+| Not ours, do not touch | Java program on port 8080, `mortalbook-*`, `fb-outlet-*` containers |
+| `curl` to the site gives 403 | Normal: anti-scraper protection. Test the site in a browser. |
+
+### Site is down or slow
 
 ```bash
+cd /var/www/kossti-api
+./kossti.sh status                 # API: ok? Frontend: up (HTTP 403) = fine
+./kossti.sh restart                # restart the API only
+pm2 restart kossti --update-env    # restart the frontend only
+./kossti.sh restart-all            # restart API + database + frontend
+./kossti.sh start                  # containers missing (e.g. after reboot)
+pm2 restart all                    # restart every PM2 app
+systemctl status nginx             # nothing loads at all?
+nginx -t && systemctl restart nginx
+```
+
+### Find out why
+
+```bash
+./kossti.sh logs                   # API log (Ctrl+C to exit)
+./kossti.sh logs postgres          # database log
+pm2 logs kossti --lines 100        # frontend log
+cat /var/log/kossti-watchdog.log   # automatic restarts
+free -h                            # memory full?
+df -h                              # disk full?
+pm2 list                           # ↺ rising by itself = frontend crashing
+docker compose -f docker-compose.prod.yml ps -a                   # container status, incl. stopped
+docker compose -f docker-compose.prod.yml logs --tail=50 postgres # why postgres stopped
+curl http://127.0.0.1:8090/health  # {"status":"ok"} = API fine
+```
+
+### What is running / which port is used
+
+```bash
+pm2 list                           # Node apps
+pm2 show kossti                    # details, "exec cwd" = folder
+docker ps                          # running containers
+docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}'
+ss -ltnp                           # every port and its program
+ss -ltnp | grep ':8090'            # who uses port 8090 (nothing = free)
+systemctl list-units --type=service | grep -i -E "kossti|crit|go"   # services
+curl -4 ifconfig.me                # this server's public IP
+```
+
+### Update the code
+
+```bash
+# backend
+cd /var/www/kossti-api && ./kossti.sh deploy     # git pull + rebuild + restart
+
+# frontend
+cd /var/www/kossti
+git pull origin main && npm install && npm run build
+pm2 restart kossti && pm2 save
+```
+
+Commit from the PC first:
+
+```powershell
+cd I:\GO\kossti\gocrit_server
+git add <files>
+git add --chmod=+x kossti.sh
+git commit -m "message"
+git push
+```
+
+### Copy files between PC and VPS
+
+```powershell
+scp docker-compose.prod.yml kossti.sh .dockerignore root@VPS_IP:/var/www/kossti-api/   # PC -> VPS
+scp root@VPS_IP:/root/backups/kossti-YYYY-MM-DD-HHMM.dump C:\Backups\                 # VPS -> PC
+```
+
+```bash
+sed -i 's/\r$//' kossti.sh && chmod +x kossti.sh   # after copying a script from Windows
+cat > kossti.sh <<'SCRIPT'                         # or write a file directly on the VPS
+...content...
+SCRIPT
+```
+
+### Database
+
+```bash
+cd /var/www/kossti-api
+docker compose -f docker-compose.prod.yml exec postgres psql -U kossti -d kossti   # SQL shell, \q to exit
+docker compose -f docker-compose.prod.yml exec postgres psql -U kossti -d kossti -c "select count(*) from products;"
+```
+
+### Backup and restore (details: section 3A)
+
+```bash
+cd /var/www/kossti-api
+./kossti.sh backup                                 # backup now (also runs every night at 03:30)
+./kossti.sh list-backups                           # all backups, newest first
+./kossti.sh test-restore                           # check the newest backup works (live data untouched)
+./kossti.sh test-restore /root/backups/FILE.dump   # check a specific backup
+./kossti.sh restore /root/backups/FILE.dump        # REPLACE live data (asks YES, saves a safety copy first)
+./kossti.sh restore /root/backups/before-restore-DATE.dump   # undo the last restore
+```
+
+```powershell
+scp root@VPS_IP:/root/backups/FILE.dump C:\Backups\        # copy a backup to the PC (do weekly)
+scp C:\Backups\FILE.dump root@VPS_IP:/root/backups/        # put a PC copy back on the VPS
+```
+
+### Settings (.env.production)
+
+```bash
+nano /var/www/kossti-api/.env.production       # edit (Ctrl+O Enter saves, Ctrl+X exits)
+./kossti.sh restart                            # apply changes
+grep -E '^DB_' .env.production                 # show DB settings
+cat -A .env.production | grep DB_              # ^M at line end = Windows endings
+sed -i 's/\r$//' .env.production               # fix them
+chmod 600 .env.production                      # only root can read
+ls -la .env .env.production                    # .env -> .env.production must exist
+ln -sf .env.production .env                    # recreate the shortcut
+docker compose -f docker-compose.prod.yml config | grep POSTGRES_   # check values are read
+openssl rand -hex 32                           # new random password/secret
+sed -i "s/^DB_PASSWORD=.*/DB_PASSWORD=$(openssl rand -hex 32)/" .env.production   # only before first DB start!
+sed -i 's/^JWT_SECRET=.*/JWT_SECRET=NEW_SECRET/' .env.production
+nano /var/www/kossti/.env                      # frontend: API_URL=http://127.0.0.1:8090
+pm2 restart kossti --update-env                # apply frontend env changes
+```
+
+### Port already in use
+
+```bash
+ss -ltnp | grep ':8080'                        # who has it
+docker stop NAME && docker update --restart=no NAME   # only if it is an old Kossti container
+kill PID                                       # only if it is an old Kossti process
+sed -i 's/127\.0\.0\.1:8080:8080/127.0.0.1:8090:8080/' docker-compose.prod.yml   # or move Kossti
+sed -i 's#http://127.0.0.1:8080/health#http://127.0.0.1:8090/health#' kossti.sh
+```
+
+### Reboot-proofing, cron, HTTPS
+
+```bash
+pm2 startup && pm2 save                        # frontend starts on boot
+crontab -e                                     # edit jobs (lines in section 5.4)
+crontab -l                                     # list jobs
+./kossti.sh watchdog                           # run the check by hand (silent = all up)
+ln -s /etc/nginx/sites-available/kossti-api /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+certbot --nginx -d api.kossti.com
+curl https://api.kossti.com/health
+```
+
+### Copy data from Railway again (only before go-live; it replaces VPS data)
+
+```bash
+cd /var/www/kossti-api
+RAILWAY_URL='postgresql://postgres:PASSWORD@switchyard.proxy.rlwy.net:PORT/railway?sslmode=require'
+echo "$RAILWAY_URL"
+docker run --rm postgres:17 psql "$RAILWAY_URL" -c "select count(*) from products;"
+rm -f kossti.dump
+docker run --rm -v "$PWD":/backup postgres:17 pg_dump --dbname="$RAILWAY_URL" -Fc --no-owner --no-privileges -f /backup/kossti.dump
+ls -lh kossti.dump                              # must be MB, not 0
+docker compose -f docker-compose.prod.yml exec -T postgres pg_restore -U kossti -d kossti --no-owner --no-privileges < kossti.dump
+rm kossti.dump && unset RAILWAY_URL
+```
+
+### Automatic deploy (GitHub Actions, details: section 8)
+
+Push to `main` on GitHub = deploy. Backend repo `gocrit_server`, frontend repo `Kossti-Client` (local folder `crit_client`).
+
+```bash
+cd /var/www/kossti-api
+./kossti.sh deploy           # deploy backend by hand (same as GitHub does)
+./kossti.sh deploy-web       # deploy frontend by hand
+ssh -i /root/.ssh/github_actions root@localhost status   # test the GitHub key (only while the private key is still on the VPS)
+cat /root/.ssh/authorized_keys                           # keys allowed to log in
+```
+
+GitHub → repo → **Actions** tab: see each deploy, its log, and the **Run workflow** button to deploy again.
+
+### Reset a broken, EMPTY database (deletes all data)
+
+```bash
+docker compose -f docker-compose.prod.yml down -v
+docker compose -f docker-compose.prod.yml up -d postgres
+docker compose -f docker-compose.prod.yml ps       # wait for (healthy)
+```
+
+### Never
+
+- `docker compose down -v` when the database has real data.
+- Put the Railway URL/password into `.env.production`.
+- Run PowerShell (PC) commands such as `scp ... I:\...` in the VPS terminal.
+- Stop the Java program, `mortalbook-*` or `fb-outlet-*`.
+- Put a GitHub token in a git URL.
+- Edit code directly on the VPS: the next deploy overwrites it with GitHub `main`.
+
+---
+
+## 1. How it is set up
+
+```
+Internet → Nginx ─┬─ kossti.com     → 127.0.0.1:3000  Next.js frontend (PM2)
+                  └─ api.kossti.com → 127.0.0.1:8090  Go API (Docker)
+                                                        └─ PostgreSQL 17 (Docker, not reachable from the internet)
+```
+
+| Part | Folder on the VPS | Runs with | Name |
+|---|---|---|---|
+| Frontend (Next.js) | `/var/www/kossti` | PM2 | `kossti` |
+| Backend (Go API) | `/var/www/kossti-api` | Docker Compose | service `api` |
+| Database (PostgreSQL 17) | Docker volume `kossti-api_pgdata` | Docker Compose | service `postgres` |
+
+Files in `/var/www/kossti-api`:
+
+| File | What it is |
+|---|---|
+| `docker-compose.prod.yml` | Describes the two containers (`postgres`, `api`): which image, which settings, which ports, restart automatically. |
+| `.env.production` | The secrets and settings (DB user/password, JWT secret, AWS keys). Not in git, created by hand on the server. |
+| `.env` | A shortcut (symlink) to `.env.production`. Docker Compose reads `.env` automatically, so commands work without `--env-file`. |
+| `kossti.sh` | Helper script: `start`, `stop`, `restart`, `restart-all`, `deploy`, `status`, `logs`, `backup`, `watchdog`. |
+| `uploads/` | Files served at `/uploads`, kept outside the container so they survive rebuilds. |
+
+The VPS also runs other projects (mortalbook, fb-outlet, and a Java program on port 8080). Do not stop or change them. Kossti uses ports 3000 (frontend) and 8090 (API, inside the container it is still 8080).
+
+The Railway database still exists and was not changed. It was only read from to copy the data.
+
+---
+
+## 2. When the site is offline
+
+```bash
+ssh root@YOUR_VPS_IP
 /var/www/kossti-api/kossti.sh status
 ```
 
-That shows the containers, PM2 and whether each part answers. Then:
+`status` shows the containers, PM2, and whether the API and the frontend answer. Then:
 
-| Symptom | Fix |
+| What you see | What to run |
 |---|---|
-| API shows `DOWN` | `/var/www/kossti-api/kossti.sh restart` |
-| Frontend shows `DOWN` | `pm2 restart kossti --update-env` |
+| `API: DOWN` | `/var/www/kossti-api/kossti.sh restart` |
+| `Frontend: DOWN (HTTP 000 or 5xx)` | `pm2 restart kossti --update-env` |
+| `Frontend: up (HTTP 403)` | Normal. The site's anti-scraper protection blocks `curl`; the frontend is working. |
 | Both down, or not sure | `/var/www/kossti-api/kossti.sh restart-all` |
-| Browser shows **502 Bad Gateway** | The app behind Nginx is down; use the fixes above |
+| Containers missing (after a reboot) | `/var/www/kossti-api/kossti.sh start` |
+| Browser shows **502 Bad Gateway** | Nginx works, but the app behind it is down. Use the rows above. |
 | Nothing loads at all | `systemctl status nginx`, then `nginx -t && systemctl restart nginx` |
-| Containers are missing after a reboot | `/var/www/kossti-api/kossti.sh start` |
 
-To find out **why** it went down:
+Find out **why** it went down:
 
 ```bash
-/var/www/kossti-api/kossti.sh logs          # API logs
-/var/www/kossti-api/kossti.sh logs postgres # database logs
-pm2 logs kossti --lines 100                 # frontend logs
-cat /var/log/kossti-watchdog.log            # automatic restarts (see step 9)
-free -h && df -h                            # out of memory or disk?
+/var/www/kossti-api/kossti.sh logs            # API logs (Ctrl+C to exit)
+/var/www/kossti-api/kossti.sh logs postgres   # database logs
+pm2 logs kossti --lines 100                   # frontend logs
+cat /var/log/kossti-watchdog.log              # automatic restarts (after section 5.4)
+free -h                                       # memory: is "available" near 0?
+df -h                                         # disk: is / at 100%?
 ```
 
-Running out of memory or disk is the most common reason for both apps stopping at once.
+Running out of memory or disk is the most common reason for everything stopping at once.
+
+In `pm2 list`, the `↺` column counts restarts of the frontend. Your own `pm2 restart` commands count too, but if the number keeps rising by itself, the app is crashing: check `pm2 logs kossti --lines 100`.
+
+The site cannot be tested with `curl` from the server: its anti-scraper protection answers `403 Blocked` to curl. Test the frontend in a browser; `kossti.sh status` treats 403 as "up".
 
 ---
 
-## Installation (one time)
+## 3. Day-to-day commands
 
-### 1. Prerequisites
+Run these from `/var/www/kossti-api` (`cd /var/www/kossti-api`).
 
-Docker, Nginx, Node.js and PM2 are already installed for the frontend. Check:
+| Task | Command |
+|---|---|
+| Status of everything | `./kossti.sh status` |
+| Restart the backend | `./kossti.sh restart` |
+| Restart backend + database + frontend | `./kossti.sh restart-all` |
+| Deploy new backend code | `./kossti.sh deploy` (git pull + rebuild + restart) |
+| Backend logs | `./kossti.sh logs` |
+| Back up the database now | `./kossti.sh backup` (saved in `/root/backups`) |
+| List backups | `./kossti.sh list-backups` |
+| Test that a backup works | `./kossti.sh test-restore` |
+| Restore a backup | `./kossti.sh restore /root/backups/FILE.dump` (section 3A) |
+| Open a database shell | `docker compose -f docker-compose.prod.yml exec postgres psql -U kossti -d kossti` (type `\q` to exit) |
+| Deploy new frontend code | `cd /var/www/kossti && git pull && npm install && npm run build && pm2 restart kossti` |
 
-```bash
-docker --version && docker compose version
-nginx -v
-pm2 -v
+Backups and restores: see section 3A.
+
+---
+
+## 3A. Database backup and restore
+
+### How backups are made
+
+| | |
+|---|---|
+| **What** | The whole `kossti` database (all tables, data, indexes), made with `pg_dump -Fc` inside the postgres container. |
+| **When** | Automatically every night at 03:30 (cron job from section 5.4), and whenever you run `./kossti.sh backup`. |
+| **Where** | `/root/backups/kossti-YYYY-MM-DD-HHMM.dump` on the VPS. About 7.5 MB each. |
+| **How long** | Nightly backups older than 14 days are deleted automatically. `before-restore-*.dump` files are kept until you delete them. |
+| **Log** | `/var/log/kossti-backup.log` |
+| **Not included** | Images (they are on S3) and `/var/www/kossti-api/uploads`. |
+
+**Important:** these backups are on the same VPS. If the VPS itself is lost or broken, they are lost too. Copy a backup to your PC regularly (for example once a week):
+
+```powershell
+# PowerShell on the PC
+mkdir C:\Backups -Force
+scp root@VPS_IP:/root/backups/kossti-YYYY-MM-DD-HHMM.dump C:\Backups\
 ```
 
-If `docker compose` is missing: `apt install docker-compose-plugin`.
+### Check that backups work
 
-### 2. Make the frontend survive reboots
-
-If this was never done, the frontend stays offline after every VPS reboot:
+A backup is only useful if it can be restored. Test it now and then:
 
 ```bash
-pm2 startup        # run the command it prints, if it prints one
-pm2 save
+cd /var/www/kossti-api
+./kossti.sh list-backups          # newest first; sizes should be similar (~7.5 MB), never 0
+tail /var/log/kossti-backup.log   # "Saved ..." line for every night
+./kossti.sh test-restore          # restores the newest backup into a temporary database,
+                                  # prints products / users / reviews counts, then deletes it
 ```
 
-### 3. Clone the backend
+`test-restore` never touches the live database.
 
-Do not put a GitHub token in the clone URL. Use an SSH deploy key (GitHub repo → Settings → Deploy keys) or `gh auth login`.
+### Restore: which situation are you in?
+
+| Problem | What to do |
+|---|---|
+| Data was deleted or broken by mistake (e.g. products gone, bad admin edit) | Restore the newest backup from **before** the mistake: "Restore the whole database" below. |
+| Only one table is broken | "Restore one table" below. |
+| Database container won't start / volume broken | "Database is broken or empty" below. |
+| The whole VPS is lost (new server) | "New server" below, using the copy on your PC. |
+| A restore made things worse | `./kossti.sh restore /root/backups/before-restore-DATE.dump`. That is the copy taken just before the restore. |
+
+### Restore the whole database
+
+```bash
+cd /var/www/kossti-api
+./kossti.sh list-backups                                           # pick a file from BEFORE the problem
+./kossti.sh test-restore /root/backups/kossti-2026-12-13-2009.dump # optional: check it first
+./kossti.sh restore /root/backups/kossti-2026-12-13-2009.dump      # type YES when asked
+```
+
+What `restore` does, step by step:
+
+1. Checks that the file exists, is not empty and is a valid backup.
+2. Asks you to type `YES`.
+3. Saves the current data to `/root/backups/before-restore-DATE.dump` (so you can undo).
+4. Stops the API, so nobody writes during the restore. The watchdog leaves it alone while a restore runs.
+5. Empties the database and loads the backup.
+6. Starts the API again and prints the product count.
+
+Anything saved after the backup was made (new reviews, users, products) is lost. Restoring an older backup always means going back in time.
+
+If it prints `RESTORE FAILED`, run the undo command it shows. The same commands without the script:
+
+```bash
+cd /var/www/kossti-api
+docker compose -f docker-compose.prod.yml exec -T postgres pg_dump -U kossti -Fc kossti > /root/backups/before-restore-manual.dump
+docker compose -f docker-compose.prod.yml stop api
+docker compose -f docker-compose.prod.yml exec -T postgres psql -U kossti -d kossti -c "drop schema public cascade; create schema public;"
+docker compose -f docker-compose.prod.yml exec -T postgres pg_restore -U kossti -d kossti --no-owner --no-privileges < /root/backups/FILE.dump
+docker compose -f docker-compose.prod.yml start api
+```
+
+### Restore one table
+
+Example: only the `brands` table is broken. This restores that table's **data** from a backup into the live database:
+
+```bash
+cd /var/www/kossti-api
+./kossti.sh backup                                                  # safety copy first
+docker compose -f docker-compose.prod.yml stop api
+docker compose -f docker-compose.prod.yml exec -T postgres psql -U kossti -d kossti -c "truncate table brands cascade;"
+docker compose -f docker-compose.prod.yml exec -T postgres pg_restore -U kossti -d kossti --data-only --table=brands < /root/backups/FILE.dump
+docker compose -f docker-compose.prod.yml start api
+```
+
+`truncate ... cascade` also empties tables that point to `brands` (e.g. `brand_translations`, `brand_category`), so restore those too by adding more `--table=NAME` options. If unsure, restore the whole database instead.
+
+### Database is broken or empty
+
+If the postgres container will not start, or the data is gone:
+
+```bash
+cd /var/www/kossti-api
+docker compose -f docker-compose.prod.yml logs --tail=50 postgres   # read why first
+./kossti.sh list-backups                                            # make sure a good backup exists!
+docker compose -f docker-compose.prod.yml down -v                   # deletes the broken database volume
+docker compose -f docker-compose.prod.yml up -d postgres
+docker compose -f docker-compose.prod.yml ps                        # wait for (healthy)
+docker compose -f docker-compose.prod.yml exec -T postgres pg_restore -U kossti -d kossti --no-owner --no-privileges < /root/backups/FILE.dump
+./kossti.sh start
+./kossti.sh status
+```
+
+`down -v` deletes the database. Only run it when you have checked that a backup file exists.
+
+### New server (VPS lost)
+
+1. Set up the new VPS with section 4 (clone, `.env.production`, `.env` shortcut, start postgres).
+2. Copy your newest PC backup to it (PowerShell on the PC):
+
+   ```powershell
+   scp C:\Backups\kossti-YYYY-MM-DD-HHMM.dump root@NEW_VPS_IP:/root/
+   ```
+
+3. On the new VPS:
+
+   ```bash
+   cd /var/www/kossti-api
+   docker compose -f docker-compose.prod.yml exec -T postgres pg_restore -U kossti -d kossti --no-owner --no-privileges < /root/kossti-YYYY-MM-DD-HHMM.dump
+   ./kossti.sh start
+   ```
+
+4. Continue with section 5 (frontend, PM2, cron, Nginx).
+
+Last resort: the old Railway database still has the data as of 2026-12-13 (section 4.5 copies it).
+
+## 4. Installation log: what was done, step by step
+
+This is the order that worked, with what each step does.
+
+### 4.0 Check what is already on the VPS
+
+```bash
+ssh root@YOUR_VPS_IP
+pm2 list                                                      # frontend: name is "kossti"
+pm2 show kossti                                               # "exec cwd" = frontend folder (/var/www/kossti)
+docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}' # all containers and their ports
+ss -ltnp                                                      # every port in use and which program uses it
+```
+
+### 4.1 Get the backend code onto the VPS
+
+**On the PC, first time only:** remove the GitHub token from the git remote (revoke it on GitHub too: Settings → Developer settings → Tokens):
+
+```powershell
+cd I:\GO\kossti\gocrit_server
+git remote -v                                                          # shows the remote URL
+git remote set-url origin https://github.com/monijaman/gocrit_server.git
+```
+
+**On the VPS:** clone without a token in the URL (use an SSH deploy key, GitHub repo → Settings → Deploy keys, or `gh auth login`):
 
 ```bash
 cd /var/www
 git clone git@github.com:monijaman/gocrit_server.git kossti-api
 cd kossti-api
-chmod +x kossti.sh
 ```
 
-### 4. Create `.env.production`
+The new files (`docker-compose.prod.yml`, `kossti.sh`, `.dockerignore`) were not in git yet, so they were copied from the PC with `scp` (run in PowerShell on the PC):
+
+```powershell
+cd I:\GO\kossti\gocrit_server
+scp docker-compose.prod.yml kossti.sh .dockerignore root@YOUR_VPS_IP:/var/www/kossti-api/
+```
+
+Then on the VPS:
+
+```bash
+cd /var/www/kossti-api
+sed -i 's/\r$//' kossti.sh     # remove Windows line endings
+chmod +x kossti.sh             # allow running it as ./kossti.sh
+```
+
+**PC or VPS?** `scp` is run in **PowerShell on the Windows PC**, never in the VPS terminal (there it fails with `cd: I:GOkosstigocrit_server: No such file or directory`). Replace `YOUR_VPS_IP` with the real IP; to find it, run this on the VPS:
+
+```bash
+curl -4 ifconfig.me
+```
+
+**Without scp:** a file can also be written directly in the VPS terminal with a heredoc. Everything between the two `SCRIPT` lines is saved into the file:
+
+```bash
+cd /var/www/kossti-api
+cat > kossti.sh <<'SCRIPT'
+...paste the full content of kossti.sh from the repository here...
+SCRIPT
+chmod +x kossti.sh
+./kossti.sh status
+```
+
+This is how the fixed `kossti.sh` (403 = frontend up) was installed.
+
+Once these files are committed and pushed, `git pull` does the same. To commit them from the PC:
+
+```powershell
+cd I:\GO\kossti\gocrit_server
+git add docker-compose.prod.yml kossti.sh .dockerignore .gitattributes Readme/VPS_DEPLOYMENT.md readme.md Readme/README.md
+git add --chmod=+x kossti.sh        # store the script as executable
+git commit -m "Add VPS deployment"
+git push
+```
+
+Then on the VPS: `cd /var/www/kossti-api && git pull`.
+
+`.gitattributes` keeps `*.sh` files with Linux line endings even when committed from Windows.
+
+### 4.2 Create `.env.production`
 
 ```bash
 nano /var/www/kossti-api/.env.production
@@ -99,13 +533,14 @@ nano /var/www/kossti-api/.env.production
 GO_ENV=production
 PORT=8080
 
+DB_HOST=postgres
+DB_PORT=5432
 DB_USER=kossti
-DB_PASSWORD=CHANGE_ME
+DB_PASSWORD=LONG_RANDOM_PASSWORD
 DB_NAME=kossti
 DB_SSLMODE=disable
 
-JWT_SECRET=CHANGE_ME
-
+JWT_SECRET=SAME_AS_RAILWAY
 S3_BUCKET=kossti
 AWS_REGION=ap-southeast-1
 AWS_ACCESS_KEY_ID=...
@@ -113,108 +548,227 @@ AWS_SECRET_ACCESS_KEY=...
 OPENAI_API_KEY=...
 ```
 
-- Generate each `CHANGE_ME` with `openssl rand -hex 32`.
-- Do **not** set `DATABASE_URL`: the server prefers it over the `DB_*` values.
-- `DB_HOST` and `DB_PORT` are set by `docker-compose.prod.yml`, so leave them out.
-- Use `JWT_SECRET` from Railway if existing users should stay logged in.
+- These are the **VPS** database values. Never put the Railway host or password here, or the VPS backend would keep using Railway.
+- `DB_HOST=postgres` is the name of the database container. Containers find each other by service name.
+- Write `NAME=value` with no spaces around `=` and no quotes.
+- Generate passwords with `openssl rand -hex 32`.
+- Do not set `DATABASE_URL`: the server prefers it over the `DB_*` values.
+
+Protect and check the file:
 
 ```bash
-chmod 600 .env.production
+cd /var/www/kossti-api
+chmod 600 .env.production                         # only root can read it
+sed -i 's/\r$//' .env.production                  # remove Windows line endings, if any
+cat -A .env.production | grep DB_                 # lines must end in $ (not ^M$)
+grep -E '^DB_' .env.production                    # shows the DB settings
 ```
 
-### 5. Start the database
+Set a strong random DB password in one command (do this **before** the database is first started; Postgres keeps the first password):
 
 ```bash
-./kossti.sh start
-docker compose --env-file .env.production -f docker-compose.prod.yml ps   # postgres should be "healthy"
+sed -i "s/^DB_PASSWORD=.*/DB_PASSWORD=$(openssl rand -hex 32)/" .env.production
 ```
 
-The API may restart a few times until the data is imported; that is fine.
+Use the same JWT secret as Railway, so logged-in users stay logged in:
 
-### 6. Copy the data from Railway
+```bash
+sed -i 's/^JWT_SECRET=.*/JWT_SECRET=THE_RAILWAY_JWT_SECRET/' .env.production
+grep -E '^(JWT_SECRET|DB_HOST|DB_USER|DB_NAME)=' .env.production   # DB_HOST=postgres, DB_USER=kossti, DB_NAME=kossti
+```
 
-Get the **public** connection URL of the Railway PostgreSQL database from the Railway dashboard (Postgres service → Connect). Then:
+### 4.3 Let Docker Compose read the env file automatically
+
+```bash
+cd /var/www/kossti-api
+ls -la .env .env.production                     # does the shortcut exist?
+ln -s .env.production .env                      # create it (use ln -sf to replace an old one)
+ls -la .env                                     # shows: .env -> .env.production
+docker compose -f docker-compose.prod.yml config | grep POSTGRES_
+```
+
+- `ln -s` creates a shortcut called `.env` that points to `.env.production`.
+- `config` prints the final configuration. It must show `POSTGRES_USER: kossti` and no `variable is not set` warnings.
+
+### 4.4 Start the database
+
+```bash
+docker compose -f docker-compose.prod.yml up -d postgres
+docker compose -f docker-compose.prod.yml ps
+```
+
+Repeat `ps` until STATUS shows **(healthy)**. Commands run before that fail with a `socket ... No such file` error.
+
+If it shows `Exited` or `Restarting`, or `service "postgres" is not running`:
+
+```bash
+docker compose -f docker-compose.prod.yml ps -a                      # -a also lists stopped containers
+docker compose -f docker-compose.prod.yml logs --tail=50 postgres    # why it stopped
+```
+
+If it was started once with wrong or blank settings and holds **no real data yet**, reset it and start again:
+
+```bash
+docker compose -f docker-compose.prod.yml down -v       # deletes the (empty) database volume
+docker compose -f docker-compose.prod.yml up -d postgres
+docker compose -f docker-compose.prod.yml ps            # wait for (healthy)
+```
+
+### 4.5 Copy all data from Railway (Railway is only read, not changed)
+
+Get the URL from Railway: Postgres service → Variables → `DATABASE_PUBLIC_URL` → eye icon. Use the public URL, not `DATABASE_URL`, which only works inside Railway.
 
 ```bash
 cd /var/www/kossti-api
 
-# dump Railway (postgres:17 matches Railway's server version)
+# 1. keep the URL in a variable (single quotes!)
+RAILWAY_URL='postgresql://postgres:RAILWAY_PASSWORD@switchyard.proxy.rlwy.net:PORT/railway?sslmode=require'
+echo "$RAILWAY_URL"       # check: must show the full URL, no placeholders
+rm -f kossti.dump         # remove an old or empty dump file
+
+# 2. test the connection: prints the product count on Railway
+docker run --rm postgres:17 psql "$RAILWAY_URL" -c "select count(*) from products;"
+
+# 3. dump Railway into a file
 docker run --rm -v "$PWD":/backup postgres:17 \
-  pg_dump "RAILWAY_PUBLIC_DATABASE_URL" -Fc --no-owner --no-privileges -f /backup/railway.dump
+  pg_dump --dbname="$RAILWAY_URL" -Fc --no-owner --no-privileges -f /backup/kossti.dump
+ls -lh kossti.dump        # must be several MB (was 7.5 MB), never 0
 
-# restore into the VPS database
-docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
-  pg_restore -U kossti -d kossti --no-owner --no-privileges < railway.dump
+# 4. import the file into the VPS database
+docker compose -f docker-compose.prod.yml exec -T postgres \
+  pg_restore -U kossti -d kossti --no-owner --no-privileges < kossti.dump
 
-rm railway.dump
+# 5. check
+docker compose -f docker-compose.prod.yml exec postgres psql -U kossti -d kossti -c "select count(*) from products;"
 ```
 
-Check that the data arrived:
+Result on 2026-12-13: 2,255 products, 28 tables, all with data.
+
+### 4.6 Check that every table was copied
 
 ```bash
-docker compose --env-file .env.production -f docker-compose.prod.yml exec postgres \
-  psql -U kossti -d kossti -c "select count(*) from products;"
+cat > /tmp/count.sql <<'EOF'
+select table_name,
+  (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', table_schema, table_name), false, true, '')))[1]::text::int as rows
+from information_schema.tables
+where table_schema = 'public' and table_type = 'BASE TABLE'
+order by 1;
+EOF
+
+docker run --rm -i postgres:17 psql "$RAILWAY_URL" -At -F ' ' < /tmp/count.sql > /tmp/railway.txt
+docker compose -f docker-compose.prod.yml exec -T postgres psql -U kossti -d kossti -At -F ' ' < /tmp/count.sql > /tmp/vps.txt
+diff /tmp/railway.txt /tmp/vps.txt && echo "ALL TABLES MATCH"
 ```
 
-**Starting from an empty database instead:** skip the dump and run the migrations and seeders against the container (see section 5 of `readme.md`).
+This counts the rows of every table on both sides and compares them. Small differences in `refresh_tokens` are normal, because people kept logging in on Railway.
 
-### 7. Start the API
+Row counts on the VPS after the copy:
+
+| Table | Rows | Table | Rows |
+|---|---|---|---|
+| products | 2255 | specifications | 85713 |
+| product_translations | 2158 | specification_translations | 78500 |
+| product_reviews | 1158 | specification_keys | 719 |
+| product_review_translations | 1060 | specification_key_translations | 640 |
+| images | 8759 | brands | 654 |
+| categories | 136 | brand_translations | 575 |
+| category_translations | 132 | brand_category | 1284 |
+| comments | 24 | contacts | 25 |
+| users | 9 | refresh_tokens | 182 |
+| form_generator | 9 | feedback | 3 |
+
+Images are not in the database; they are on S3 and keep working with the same AWS keys.
+
+To see the VPS table list on screen: `cat /tmp/vps.txt`
+
+### 4.7 Use port 8090 for the API (8080 was taken)
+
+Starting the API failed with `failed to bind host port 127.0.0.1:8080/tcp: address already in use`. Finding out who uses the port:
 
 ```bash
-./kossti.sh restart
-./kossti.sh logs                     # look for "Server ready and accepting connections"
-curl http://127.0.0.1:8080/health    # {"status":"ok"}
+ss -ltnp | grep ':8080'        # showed a Java program (pid 1040), not Kossti
+ss -ltnp | grep ':8090'        # prints nothing = 8090 is free
 ```
 
-### 8. Connect the frontend and add the API domain
-
-**Frontend:** `API_URL` is read on the server side, so no rebuild is needed:
+Because that program belongs to something else, Kossti was moved to host port 8090 (inside the container the server still uses 8080):
 
 ```bash
-nano /var/www/kossti/.env          # API_URL=http://127.0.0.1:8080
+cd /var/www/kossti-api
+sed -i 's/127\.0\.0\.1:8080:8080/127.0.0.1:8090:8080/' docker-compose.prod.yml
+sed -i 's#http://127.0.0.1:8080/health#http://127.0.0.1:8090/health#' kossti.sh
+grep -n 8090 docker-compose.prod.yml kossti.sh     # both files must show 8090
+```
+
+The files in this repository already use 8090; the `sed` lines are only needed on a copy made before that change.
+
+If a port is ever blocked by an **old Kossti** program instead, stop that program rather than changing ports:
+
+```bash
+docker stop OLD_CONTAINER_NAME
+docker update --restart=no OLD_CONTAINER_NAME   # so it does not come back after a reboot
+kill PID                                        # if it is a normal process (PID from ss output)
+```
+
+### 4.8 Clean up
+
+```bash
+rm kossti.dump /tmp/railway.txt /tmp/vps.txt
+unset RAILWAY_URL
+```
+
+---
+
+## 5. Remaining setup
+
+### 5.1 Start the backend API
+
+```bash
+cd /var/www/kossti-api
+./kossti.sh start
+./kossti.sh logs                     # wait for "Server ready", then Ctrl+C
+curl http://127.0.0.1:8090/health    # {"status":"ok"}
+```
+
+The first start builds the Docker image from the Go code and takes a few minutes.
+
+`./kossti.sh logs` keeps following the log, so the `curl` line runs only after you press Ctrl+C.
+
+In the log, `warning: failed loading .env.production: no such file or directory` is **normal**: the file is not copied into the container; Docker passes its values in as environment variables instead (`env_file` in `docker-compose.prod.yml`). A good start ends with:
+
+```
+Database connection successful!
+[STARTUP] ✅ Server ready and accepting connections on 0.0.0.0:8080
+```
+
+(8080 is the port inside the container; on the VPS it is reached at 127.0.0.1:8090.)
+
+### 5.2 Point the frontend at the VPS backend
+
+```bash
+nano /var/www/kossti/.env            # set: API_URL=http://127.0.0.1:8090
 pm2 restart kossti --update-env
 pm2 save
 ```
 
-**Public API domain** (needed by the Flutter app): in Hostinger DNS add an A record `api → VPS_IP`, then create `/etc/nginx/sites-available/kossti-api`:
+`API_URL` is read on the server side, so no `npm run build` is needed. Open https://kossti.com and check that products load.
 
-```nginx
-server {
-    listen 80;
-    server_name api.kossti.com;
-    client_max_body_size 10M;
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 60s;
-    }
-}
-```
+### 5.3 Make the frontend start after a reboot
 
 ```bash
-ln -s /etc/nginx/sites-available/kossti-api /etc/nginx/sites-enabled/
-nginx -t && systemctl reload nginx
-certbot --nginx -d api.kossti.com
-curl https://api.kossti.com/health
+pm2 startup        # if it prints a command, run that command
+pm2 save
 ```
 
-Then add `https://api.kossti.com` to the backend CORS settings if needed, and change the Flutter app's base URL from the Railway URL to `https://api.kossti.com`.
+Without this, the frontend stays offline after every VPS reboot. Docker containers already restart by themselves (`restart: always`).
 
-### 9. Automatic restart and daily backup
-
-Docker restarts the containers if they crash or the VPS reboots (`restart: always`). The watchdog also catches the case where a process is running but no longer answering, and restarts it.
+### 5.4 Automatic restart (watchdog) and daily backup
 
 ```bash
 mkdir -p /root/backups
 crontab -e
 ```
 
-Add:
+Add at the bottom:
 
 ```cron
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -222,37 +776,385 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 30 3 * * *  /var/www/kossti-api/kossti.sh backup   >> /var/log/kossti-backup.log 2>&1
 ```
 
-Backups are kept for 14 days in `/root/backups`. Copy them off the server from time to time, for example to S3 or to your PC with `scp`.
+- Every 5 minutes the watchdog checks that the API and the frontend answer, and restarts whichever does not.
+- Every night at 03:30 the database is backed up to `/root/backups` (kept 14 days). Copy backups off the server now and then.
 
-Keep Railway running for a day or two until the VPS has run without problems, then switch it off.
+Test both by hand once, and check that cron has them:
+
+```bash
+/var/www/kossti-api/kossti.sh status                                # API: ok, Frontend: up (HTTP 403)
+/var/www/kossti-api/kossti.sh backup && ls -lh /root/backups        # first backup on 2026-12-13: 7.5 MB
+/var/www/kossti-api/kossti.sh watchdog                              # prints nothing when all is up
+crontab -l                                                          # lists the installed jobs
+```
+
+Copy a backup to the PC (PowerShell on the PC):
+
+```powershell
+scp root@YOUR_VPS_IP:/root/backups/kossti-2026-12-13-2009.dump C:\Backups\
+```
+
+### 5.5 Public API domain (for the Flutter app)
+
+1. Hostinger DNS: add an A record `api` → VPS IP.
+2. Create `/etc/nginx/sites-available/kossti-api`:
+
+   ```nginx
+   server {
+       listen 80;
+       server_name api.kossti.com;
+       client_max_body_size 10M;
+
+       location / {
+           proxy_pass http://127.0.0.1:8090;
+           proxy_http_version 1.1;
+           proxy_set_header Host $host;
+           proxy_set_header X-Real-IP $remote_addr;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+       }
+   }
+   ```
+
+3. Enable it and add HTTPS:
+
+   ```bash
+   ln -s /etc/nginx/sites-available/kossti-api /etc/nginx/sites-enabled/
+   nginx -t && systemctl reload nginx
+   certbot --nginx -d api.kossti.com
+   curl https://api.kossti.com/health
+   ```
+
+4. Change the Flutter app's base URL from the Railway URL to `https://api.kossti.com`.
+
+### 5.6 Security to-do
+
+- Change the Railway database password (Railway → Postgres → Variables → `POSTGRES_PASSWORD`, redeploy). It was shared in a chat. The data stays.
+- Replace the weak JWT secret with `openssl rand -hex 32` in `.env.production`, then `./kossti.sh restart`. Everyone has to log in again once.
+- Revoke the GitHub token that was stored in the git remote URL, and use an SSH deploy key instead.
+
+### 5.7 Railway from now on
+
+Railway keeps running with the old data. Once the frontend and Flutter app use the VPS, new data is saved **only on the VPS**. Running section 4.5 again would replace the VPS data with Railway's older data, so do not repeat it after go-live.
 
 ---
 
-## Day-to-day commands
+## 6. Command dictionary
 
-| Task | Command |
+### Docker Compose
+
+| Command | Meaning |
 |---|---|
-| Deploy new backend code | `/var/www/kossti-api/kossti.sh deploy` |
-| Deploy new frontend code | `cd /var/www/kossti && git pull && npm install && npm run build && pm2 restart kossti` |
-| Restart the backend | `/var/www/kossti-api/kossti.sh restart` |
-| Restart everything | `/var/www/kossti-api/kossti.sh restart-all` |
-| Status of everything | `/var/www/kossti-api/kossti.sh status` |
-| Backend logs | `/var/www/kossti-api/kossti.sh logs` |
-| Backup now | `/var/www/kossti-api/kossti.sh backup` |
-| Open a database shell | `cd /var/www/kossti-api && docker compose --env-file .env.production -f docker-compose.prod.yml exec postgres psql -U kossti -d kossti` |
+| `docker compose -f docker-compose.prod.yml ...` | Run a Compose command using the production file. `-f` = which file. |
+| `up -d` | Create and start the containers. `-d` = in the background. |
+| `up -d postgres` | Start only the `postgres` service. |
+| `up -d --build api` | Rebuild the API image from the current code, then start it. |
+| `ps` / `ps -a` | List the containers and their status. `-a` also shows stopped ones. |
+| `logs -f --tail=200 api` | Show the last 200 log lines and keep following. Ctrl+C to exit. |
+| `restart api` | Restart one service. |
+| `stop` | Stop containers, keep everything. |
+| `down` | Stop and remove containers. Data in the volume is kept. |
+| `down -v` | **Also deletes the database volume = all data.** Only for an empty, broken setup. |
+| `exec postgres <cmd>` | Run a command inside the running `postgres` container. |
+| `exec -T` | Same, without a terminal: needed when feeding a file with `<` or saving with `>`. |
+| `config` | Print the final config with variables filled in; shows warnings if a variable is missing. |
+| `--env-file .env.production` | Read variables from this file. Not needed while the `.env` shortcut exists. |
 
-### Restore a backup
+### Docker
+
+| Command | Meaning |
+|---|---|
+| `docker run --rm postgres:17 <cmd>` | Start a temporary Postgres 17 container just to run one command (e.g. `pg_dump`), then delete it (`--rm`). |
+| `-v "$PWD":/backup` | Make the current folder visible inside that container as `/backup`, so the dump file lands on the VPS. |
+| `-i` | Pass input (`< file`) into the container. |
+| `docker ps` | List all running containers on the server. |
+| `docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}'` | Same, showing only name, image and ports. |
+| `docker stop NAME` | Stop a container. |
+| `docker update --restart=no NAME` | Stop a container from starting again after a reboot. |
+| `docker image prune -f` | Delete old unused images to free disk space (done by `kossti.sh deploy`). |
+
+### PostgreSQL tools
+
+| Command | Meaning |
+|---|---|
+| `pg_dump --dbname="$URL" -Fc -f file.dump` | Export a whole database into one file. `-Fc` = compact custom format. |
+| `--no-owner --no-privileges` | Do not copy Railway's user names and permissions; the VPS user `kossti` owns everything. |
+| `pg_restore -U kossti -d kossti < file.dump` | Import a dump into the database `kossti` as user `kossti`. |
+| `--clean --if-exists` | Drop existing tables first (for restoring a backup over existing data). |
+| `pg_restore --list` | Show what is inside a backup file (also checks it is valid). |
+| `--data-only --table=NAME` | Restore only the rows of one table. |
+| `drop schema public cascade; create schema public;` | Empty the whole database (all tables) before a full restore. |
+| `createdb` / `dropdb` | Create / delete a database. |
+| `truncate table NAME cascade` | Delete all rows of a table and of tables that depend on it. |
+| `psql -U kossti -d kossti` | Open an SQL shell. `-c "..."` runs one query and exits. |
+| `-At -F ' '` | Plain output with no headers, columns separated by a space (good for comparing). |
+
+### PM2 (frontend)
+
+| Command | Meaning |
+|---|---|
+| `pm2 list` | Show running Node apps. |
+| `pm2 restart kossti --update-env` | Restart the frontend and reload its environment variables. |
+| `pm2 logs kossti --lines 100` | Show frontend logs. |
+| `pm2 show kossti` | Details, including the folder it runs from. |
+| `pm2 restart all` | Restart every PM2 app on the server. |
+| `pm2 save` | Remember the current list so it comes back after reboot. |
+| `pm2 startup` | Make PM2 start when the server boots. |
+
+### Shell
+
+| Command | Meaning |
+|---|---|
+| `cd /var/www/kossti-api` | Go to that folder. |
+| `ls -la` / `ls -lh file` | List files, including hidden ones / show file size. |
+| `nano file` | Edit a file. Save: Ctrl+O, Enter. Exit: Ctrl+X. |
+| `ln -s target link` | Create a shortcut `link` pointing to `target`. |
+| `VAR='value'` / `"$VAR"` / `unset VAR` | Store a value in a variable / use it / remove it. Lost when the terminal closes. |
+| `grep -E '^DB_' file` | Show lines that start with `DB_`. |
+| `sed -i 's/\r$//' file` | Remove Windows line endings from a file. |
+| `chmod +x file` | Allow running a script. |
+| `curl http://127.0.0.1:8090/health` | Request a URL from the server itself. |
+| `cmd > file` / `cmd < file` | Save output into a file / feed a file as input. |
+| `diff a b` | Show the differences between two files; prints nothing if they are equal. |
+| `cmd1 && cmd2` | Run `cmd2` only if `cmd1` succeeded. |
+| `cmd1 \| cmd2` | Send the output of `cmd1` into `cmd2` (e.g. `... \| grep 8090`). |
+| `cat file` / `cat -A file` | Show a file / show it with hidden characters (`^M` = Windows line ending). |
+| `echo "$VAR"` | Print a variable, to check it is set. |
+| `rm file` / `rm -f file` | Delete a file / delete it without an error if it does not exist. |
+| `chmod 600 file` | Only the owner (root) can read and write the file. |
+| `openssl rand -hex 32` | Generate a random 64-character password. |
+| `ss -ltnp` | List every listening port and the program using it. |
+| `kill PID` | Stop a process by its process id. |
+| `free -h` / `df -h` | Memory use / disk use. |
+| `ssh root@IP` | Log in to the VPS. |
+| `scp files root@IP:/path/` | Copy files from the PC to the VPS. Run on the **PC**. |
+| `scp root@IP:/path/file C:\folder\` | Copy a file from the VPS to the PC. Run on the **PC**. |
+| `curl -4 ifconfig.me` | Show the public IP of the machine you are on. |
+| `cat > file <<'X'` ... `X` | Write the lines between the two markers into a file (heredoc). |
+| `crontab -l` | List scheduled jobs. |
+| `certbot --nginx -d DOMAIN` | Get a free HTTPS certificate and add it to Nginx. |
+| `systemctl status nginx` / `systemctl restart nginx` | Check / restart Nginx. |
+
+### Git
+
+| Command | Meaning |
+|---|---|
+| `git clone URL folder` | Download a repository into a folder. |
+| `git pull` | Get the newest code. |
+| `git remote -v` / `git remote set-url origin URL` | Show / change where the code is pushed to. |
+| `git add files` / `git add --chmod=+x file` | Mark files for the next commit / also mark a script as executable. |
+| `git commit -m "message"` / `git push` | Save a commit / upload it to GitHub. |
+| `crontab -e` | Edit scheduled jobs. |
+| `nginx -t` / `systemctl reload nginx` | Test the Nginx config / apply it without downtime. |
+
+---
+
+## 7. Problems we hit and their fixes
+
+| Error | Cause | Fix |
+|---|---|---|
+| `Process or Namespace kossti-client not found` | The PM2 name is `kossti`. | `pm2 list` shows the real name. |
+| `compose file ... docker-compose.prod.yml: no such file` | File was only on the PC, not in git yet. | Copy with `scp` or commit, push and `git pull`. |
+| `The "DB_USER" variable is not set` | Compose did not read `.env.production`. | `ln -s .env.production .env` (or add `--env-file .env.production`). |
+| `service "postgres" is not running` | Container was started with blank settings and stopped. | Fix the env file, `down -v` (only while empty), `up -d postgres`. |
+| `pg_dump: connection to server on socket "/var/run/postgresql..."` | pg_dump got no URL (variable empty or placeholder left in). | `echo "$RAILWAY_URL"`, set it again with single quotes, use `--dbname=`. |
+| `psql: connection to server on socket ...` right after start | Postgres was still starting. | Wait for `(healthy)` in `ps`. |
+| `pg_restore: input file is too short (read 0, expected 5)` | The dump file was empty because pg_dump had failed. | Redo the dump; check `ls -lh` shows MB. |
+| `relation "products" does not exist` | The import step was skipped. | Run `pg_restore` (section 4.5 step 4). |
+| Status showed `Frontend: curl: (22) ... error: 403` / `DOWN` | The frontend's middleware blocks the `curl` User-Agent with 403, so the old check thought it was down (and the watchdog would have restarted it every 5 minutes). | `kossti.sh` now counts any HTTP answer below 500 as up. Copy the new `kossti.sh` to the VPS. |
+| `cd: I:GOkosstigocrit_server: No such file` / `Could not resolve hostname your_vps_ip` | A PowerShell (PC) command was run in the VPS terminal, with the IP placeholder still in it. | Run `scp` on the PC with the real IP, or write the file on the VPS with a heredoc (section 4.1). |
+| `/usr/bin/env: 'bash\r'` | Windows line endings in `kossti.sh`. | `sed -i 's/\r$//' kossti.sh` |
+| `failed to bind host port 127.0.0.1:8080/tcp: address already in use` | Port 8080 is used by another program on the VPS (a Java process). | Kossti uses host port **8090** instead. Check a port with `ss -ltnp \| grep ':8090'`. |
+
+Never run `docker compose down -v` once the database holds real data.
+
+---
+
+## 8. GitHub Actions: automatic deploy
+
+### How it works
+
+```
+git push to main ──► GitHub Actions ──SSH (restricted key)──► VPS: kossti.sh ci
+                                                                  ├─ deploy-api  → ./kossti.sh deploy
+                                                                  └─ deploy-web  → ./kossti.sh deploy-web
+```
+
+| Repo | Workflow file | On push to `main` |
+|---|---|---|
+| `monijaman/gocrit_server` (backend) | `.github/workflows/deploy.yml` | 1. builds the Go code on GitHub (stops here if it does not compile) 2. SSH → `deploy-api` |
+| `monijaman/Kossti-Client` (frontend, local folder `crit_client`) | `.github/workflows/deploy.yml` | SSH → `deploy-web` |
+
+What the VPS does:
+
+| `./kossti.sh deploy` (backend) | `./kossti.sh deploy-web` (frontend) |
+|---|---|
+| `git fetch` + `git checkout -f -B main origin/main` (server = GitHub main exactly) | same, in `/var/www/kossti` |
+| database backup | `npm ci` |
+| `docker compose up -d --build api` | `npm run build` |
+| waits until the container is **healthy** (max 150 s) | `pm2 restart kossti` + `pm2 save` |
+| fails (red ❌ on GitHub, with the API log) if not healthy | fails if the site does not answer |
+
+While a deploy runs, the watchdog does nothing (lock file `/tmp/kossti-maintenance.lock`).
+
+**Safety:** the GitHub key can **only** run `deploy-api`, `deploy-web` or `status` on the VPS: `authorized_keys` forces every login with it into `kossti.sh ci`, which refuses everything else. A leaked key cannot open a shell or touch the other projects on the VPS. The VPS identity is pinned in `SSH_KNOWN_HOSTS`, so GitHub only talks to the real server.
+
+**Rule:** do not edit code on the VPS. Every deploy replaces it with GitHub `main`. `.env.production`, `.env`, `uploads/` and `node_modules` are not in git and are kept.
+
+### One-time setup
+
+#### Step 1: The VPS must have the new `kossti.sh` (with `ci`, `deploy-web`)
+
+PowerShell on the PC:
+
+```powershell
+cd I:\GO\kossti\gocrit_server
+scp kossti.sh root@VPS_IP:/var/www/kossti-api/
+```
+
+VPS:
 
 ```bash
 cd /var/www/kossti-api
-docker compose --env-file .env.production -f docker-compose.prod.yml stop api
-docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
-  pg_restore -U kossti -d kossti --clean --if-exists --no-owner < /root/backups/kossti-YYYY-MM-DD-HHMM.dump
-./kossti.sh start
+sed -i 's/\r$//' kossti.sh && chmod +x kossti.sh
+./kossti.sh                  # usage line must list deploy-web
 ```
 
-### Notes
+#### Step 2: The VPS must be able to download both repos from GitHub
 
-- Never run `docker compose down -v`: `-v` deletes the database volume.
-- `kossti.sh: /usr/bin/env: 'bash\r'` means the script got Windows line endings. Fix with `sed -i 's/\r$//' kossti.sh`.
-- The local development `docker-compose.yml` (password `root`, public port 5428) is for your PC only. Do not use it on the VPS.
+```bash
+git -C /var/www/kossti-api remote -v
+git -C /var/www/kossti remote -v
+git -C /var/www/kossti-api fetch origin main
+git -C /var/www/kossti fetch origin main
+```
+
+- Both `fetch` commands work → go to step 3. (Checked 2026-12-14: both repos are **public**, the VPS remotes are plain `https://github.com/...` URLs without a token, so no deploy keys are needed.)
+- A URL contains a token (`https://user:ghp_...@github.com/...`) → remove it (revoke the token on GitHub too), and use deploy keys as below.
+- `fetch` asks for a password or says `Repository not found` → the repo is private; use deploy keys:
+
+```bash
+# one read-only key per repo (GitHub allows a deploy key on one repo only)
+ssh-keygen -t ed25519 -f /root/.ssh/deploy_backend  -N "" -C "vps-pull-gocrit_server"
+ssh-keygen -t ed25519 -f /root/.ssh/deploy_frontend -N "" -C "vps-pull-Kossti-Client"
+cat /root/.ssh/deploy_backend.pub    # → GitHub gocrit_server → Settings → Deploy keys → Add (read-only)
+cat /root/.ssh/deploy_frontend.pub   # → GitHub Kossti-Client → Settings → Deploy keys → Add (read-only)
+
+cat >> /root/.ssh/config <<'EOF'
+Host github-backend
+  HostName github.com
+  User git
+  IdentityFile /root/.ssh/deploy_backend
+  IdentitiesOnly yes
+Host github-frontend
+  HostName github.com
+  User git
+  IdentityFile /root/.ssh/deploy_frontend
+  IdentitiesOnly yes
+EOF
+chmod 600 /root/.ssh/config
+
+git -C /var/www/kossti-api remote set-url origin git@github-backend:monijaman/gocrit_server.git
+git -C /var/www/kossti     remote set-url origin git@github-frontend:monijaman/Kossti-Client.git
+ssh -T git@github-backend            # answer "yes" once; says "successfully authenticated"
+ssh -T git@github-frontend
+git -C /var/www/kossti-api fetch origin main
+git -C /var/www/kossti fetch origin main
+```
+
+#### Step 3: Create the restricted key for GitHub Actions (on the VPS)
+
+```bash
+ssh-keygen -t ed25519 -f /root/.ssh/github_actions -N "" -C "github-actions-kossti"
+
+# allow it to log in, but ONLY into "kossti.sh ci"
+echo "command=\"/var/www/kossti-api/kossti.sh ci\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty $(cat /root/.ssh/github_actions.pub)" >> /root/.ssh/authorized_keys
+
+# test it
+ssh -i /root/.ssh/github_actions -o StrictHostKeyChecking=accept-new root@localhost status   # shows the status
+ssh -i /root/.ssh/github_actions root@localhost ls                                          # "Not allowed: 'ls'"
+```
+
+#### Step 4: Collect the values for the GitHub secrets (on the VPS)
+
+```bash
+curl -4 -s ifconfig.me; echo                                # → SSH_HOST (the VPS IP)
+ssh-keyscan -t ed25519,ecdsa,rsa $(curl -4 -s ifconfig.me)  # → SSH_KNOWN_HOSTS (all lines)
+cat /root/.ssh/github_actions                                # → SSH_PRIVATE_KEY (all lines, incl. BEGIN/END)
+```
+
+#### Step 5: Add the secrets in **both** repos
+
+GitHub → repo → **Settings → Secrets and variables → Actions → New repository secret**. Do it in `gocrit_server` **and** in `Kossti-Client` (secrets are per repo; in `Kossti-Client` replace the old values):
+
+| Secret | Value |
+|---|---|
+| `SSH_HOST` | VPS IP from step 4 |
+| `SSH_USER` | `root` |
+| `SSH_PRIVATE_KEY` | the whole private key from step 4 |
+| `SSH_KNOWN_HOSTS` | the `ssh-keyscan` lines from step 4 |
+
+Then delete the private key from the VPS (GitHub has it now; the `.pub` and the `authorized_keys` line stay):
+
+```bash
+rm /root/.ssh/github_actions
+```
+
+#### Step 6: Remove the old frontend deploy key
+
+The old `Kossti-Client` workflow used a key with **full** root access. Find its line in `authorized_keys` (the old one has no `command=` in front) and delete only that line. Do not delete your own login key (the one from your PC).
+
+```bash
+cp /root/.ssh/authorized_keys /root/.ssh/authorized_keys.bak
+nano /root/.ssh/authorized_keys
+```
+
+#### Step 7: Push the workflows
+
+PowerShell on the PC, backend:
+
+```powershell
+cd I:\GO\kossti\gocrit_server
+git add .github/workflows/deploy.yml kossti.sh docker-compose.prod.yml .dockerignore .gitattributes Readme/VPS_DEPLOYMENT.md readme.md Readme/README.md
+git add --chmod=+x kossti.sh
+git commit -m "Add VPS deploy via GitHub Actions"
+git push origin main
+```
+
+Frontend (the workflow runs from `main`; local work is on `develop`):
+
+```powershell
+cd I:\GO\kossti\crit_client
+git add .github/workflows/deploy.yml
+git commit -m "Deploy via restricted VPS key"
+git push origin develop
+# then merge develop into main (pull request on GitHub, or:)
+git checkout main; git pull; git merge develop; git push origin main; git checkout develop
+```
+
+Watch it: GitHub → repo → **Actions** → the newest run. Green ✅ = deployed.
+
+### Daily use
+
+| Task | How |
+|---|---|
+| Deploy backend | push to `main` of `gocrit_server` |
+| Deploy frontend | push/merge to `main` of `Kossti-Client` |
+| Deploy again without a code change | GitHub → Actions → workflow → **Run workflow** |
+| Deploy by hand on the VPS | `./kossti.sh deploy` / `./kossti.sh deploy-web` |
+| Go back to an older version | on the PC: `git revert <commit>` and push (the deploy then runs the old code) |
+
+### When a deploy fails (red ❌)
+
+Open the failed run in the Actions tab and read the last lines of the **Deploy** step.
+
+| Message | Cause | Fix |
+|---|---|---|
+| `Build the API` step failed | Go code does not compile. Nothing was deployed; the site still runs the old version. | Fix the code, push again. |
+| `Host key verification failed` | `SSH_KNOWN_HOSTS` wrong/empty, or the VPS was reinstalled. | Redo step 4 → update the secret. |
+| `Permission denied (publickey)` | `SSH_PRIVATE_KEY` wrong, or the `authorized_keys` line is missing. | Redo steps 3–5. |
+| `Not allowed: '...'` | Workflow sends a word other than `deploy-api`/`deploy-web`/`status`. | Check the last line of the workflow file. |
+| `ERROR: API is not healthy after deploy` | New code starts but crashes (log lines are printed). The database was backed up just before. | Fix and push. Quick undo: `git revert` the commit and push. |
+| `ERROR: frontend does not answer` | Next.js crashed after build. | Check `pm2 logs kossti`; fix and push, or revert. |
+| `fatal: could not read Username` / `Repository not found` (during git fetch) | VPS cannot download the repo. | Step 2 (deploy keys). |
+| `npm ci` error about package-lock | `package-lock.json` does not match `package.json`. | On the PC: `npm install`, commit `package-lock.json`, push. |

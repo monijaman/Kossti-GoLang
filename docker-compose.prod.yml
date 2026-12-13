@@ -30,7 +30,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8080:8080" # local only; Nginx exposes it as api.kossti.com
+      - "127.0.0.1:8090:8080" # local only; Nginx exposes it as api.kossti.com
     volumes:
       - ./uploads:/app/uploads # files served at /uploads survive rebuilds
     logging:
