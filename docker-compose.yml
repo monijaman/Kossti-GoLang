@@ -1,19 +1,27 @@
 services:
   postgres:
-    image: postgres:latest
+    image: postgres:17
     restart: always
     environment:
-      - POSTGRES_USER=root
-      - POSTGRES_PASSWORD=root
-      - POSTGRES_DB=kossti
-      - POSTGRES_INITDB_ARGS=--auth-host=md5
-    ports:
-      - "5428:5432"
+      POSTGRES_USER: kossti
+      POSTGRES_PASSWORD: CHANGE_TO_LONG_RANDOM   # same as DB_PASSWORD
+      POSTGRES_DB: kossti
     volumes:
-      - ./postgres-data:/var/lib/postgresql
-      - ./init-db:/docker-entrypoint-initdb.d
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U root -d kossti"]
+      test: ["CMD-SHELL", "pg_isready -U kossti -d kossti"]
       interval: 10s
-      timeout: 5s
-      retries: 3
+      retries: 5
+
+  api:
+    build: .
+    restart: always
+    env_file: .env.production
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"   # local only; Nginx exposes it
+
+volumes:
+  pgdata:

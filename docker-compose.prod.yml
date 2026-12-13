@@ -1,0 +1,43 @@
+# Production stack for the Contabo VPS: PostgreSQL + Go API.
+# Do not run this file directly; use ./kossti.sh (it passes --env-file .env.production).
+# See Readme/VPS_DEPLOYMENT.md.
+
+services:
+  postgres:
+    image: postgres:17
+    restart: always
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # No ports: the database is reachable only from the api container.
+
+  api:
+    build: .
+    restart: always
+    env_file: .env.production
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080" # local only; Nginx exposes it as api.kossti.com
+    volumes:
+      - ./uploads:/app/uploads # files served at /uploads survive rebuilds
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  pgdata:

@@ -1,5 +1,7 @@
 Go Backend of https://kossti.com/
 
+> **Production (Contabo VPS):** installation, restarting when the site is offline, backups → [Readme/VPS_DEPLOYMENT.md](Readme/VPS_DEPLOYMENT.md)
+
 ## Kossti Backend Overview
 
 `gocrit_server` is the HTTP API and data service for Kossti, a multilingual product discovery and review platform. It provides authentication, product/catalogue management, categories, brands, specifications, product images and videos, professional and user reviews, comments, feedback, contact handling, and form-generation endpoints. The web and Flutter clients consume this service.

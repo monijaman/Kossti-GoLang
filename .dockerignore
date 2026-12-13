@@ -1,0 +1,14 @@
+# Keep secrets, local data and binaries out of the Docker build
+.env
+.env.*
+!.env.example
+.git
+postgres-data
+uploads
+bin
+*.exe
+*.dump
+*.sql
+app
+server
+cmd/app/kossti_server
